@@ -1,7 +1,10 @@
 #include "blocks.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 
+#include "hdz.h"
 #include "tables.h"
 
 namespace hdz {
@@ -31,6 +34,36 @@ int group(const Bits &x, int p, int32_t *out, int first, int cnt, int v, int32_t
     }
   return p + cnt + cnt * v;
 }
+
+// thumb.DCT: orthonormal 8-point DCT-II basis, DCT[k][n].
+struct Basis {
+  float m[8][8];
+  Basis() {
+    for (int k = 0; k < 8; k++)
+      for (int n = 0; n < 8; n++) m[k][n] = float(std::sqrt(2.0 / 8) * std::cos(M_PI * (n + 0.5) * k / 8) / (k ? 1 : std::sqrt(2.0)));
+  }
+};
+const Basis DCT;
+
+// thumb._idct: zigzag coefficients -> 8 x 8 samples, s[i][j] = sum DCT[v][i] c[v][u] DCT[u][j], times scale.
+void idct(const int32_t coef[64], float scale, float s[8][8]) {
+  float c[8][8] = {}, t[8][8];
+  for (int k = 0; k < 64; k++) c[ZIGZAG[k].v][ZIGZAG[k].u] = float(coef[k]) * scale;
+  for (int v = 0; v < 8; v++)
+    for (int j = 0; j < 8; j++) {
+      float a = 0;
+      for (int u = 0; u < 8; u++) a += c[v][u] * DCT.m[u][j];
+      t[v][j] = a;
+    }
+  for (int i = 0; i < 8; i++)
+    for (int j = 0; j < 8; j++) {
+      float a = 0;
+      for (int v = 0; v < 8; v++) a += DCT.m[v][i] * t[v][j];
+      s[i][j] = a;
+    }
+}
+
+uint8_t clip(float v) { return uint8_t(std::clamp(v, 0.0f, 255.0f)); }  // then truncated, like astype(uint8)
 
 }  // namespace
 
@@ -91,6 +124,36 @@ void chroma_coefficients(const uint8_t bits[36], int32_t out[64]) {
   }
   p = group(x, p, out, 4, 4, x.num(5, 3), CSTEP2);
   group(x, p, out, 8, 8, x.num(8, 2), CSTEP2);
+}
+
+void decode_frame(const uint8_t *cells, size_t n_cells, uint8_t *rgbx) {
+  n_cells = std::min(n_cells, STREAM);
+  uint8_t pad[UNIT], luma[2][88], chroma[2][36];
+  int32_t coef[64];
+  float y[2][8][8], c[2][8][8];
+  for (int r = 0; r < ROWS; r++)
+    for (int u = 0; u < UNITS; u++) {
+      const size_t at = (size_t(r) * UNITS + u) * UNIT;
+      const uint8_t *unit = cells + at;
+      if (at + UNIT > n_cells) {  // the stream ends inside or before this unit
+        std::memset(pad, 0, UNIT);
+        if (at < n_cells) std::memcpy(pad, cells + at, n_cells - at);
+        unit = pad;
+      }
+      unit_bits(unit, luma, chroma);
+      for (int j = 0; j < 2; j++) {
+        luma_coefficients(luma[j], coef);
+        idct(coef, 128.0f / 24576, y[j]);
+        chroma_coefficients(chroma[j], coef);
+        idct(coef, 127.0f / 1920, c[j]);
+      }
+      for (int i = 0; i < 8; i++)
+        for (int x = 0; x < 16; x++) {
+          const float Y = 128 + y[x >> 3][i][x & 7], cb = c[0][i][x >> 1], cr = c[1][i][x >> 1];
+          uint8_t *p = rgbx + ((size_t(r) * 8 + i) * W + u * 16 + x) * 4;
+          p[0] = clip(Y + 1.402f * cr), p[1] = clip(Y - 0.344f * cb - 0.714f * cr), p[2] = clip(Y + 1.772f * cb), p[3] = 255;
+        }
+    }
 }
 
 }  // namespace hdz

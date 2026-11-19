@@ -2,11 +2,14 @@
 """Block decoder against the Python reference (spike/out/ref, from spike/export_ref.py).
 
     check_blocks.py coef HDZ_REPLAY    coefficients of frame 0, byte for byte
+    check_blocks.py rgb HDZ_REPLAY     pictures of frames 0-2 within +-1 per channel
 """
 import os
 import subprocess
 import sys
 import tempfile
+
+import numpy as np
 
 REF = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "spike", "out", "ref")
 NAMES = ["r1-g12", "colours", "gratings-22", "edges-05", "levels-10"]
@@ -25,5 +28,19 @@ def coef(tool):
     return bad == 0
 
 
+def rgb(tool):
+    ok = True
+    for name in NAMES:
+        ref = np.fromfile(os.path.join(REF, name + ".rgb"), np.uint8).reshape(3, 720, 960, 3).astype(int)
+        for f in range(3):
+            out = subprocess.run([tool, "--from-bits", os.path.join(REF, name + ".cells"), "--frame", str(f)],
+                                 check=True, capture_output=True).stdout
+            got = np.frombuffer(out, np.uint8).reshape(720, 960, 4)[..., :3].astype(int)
+            d = np.abs(got - ref[f])
+            print(f"{name} frame {f}: max diff {d.max()}, pixels differing {(d.max(2) > 0).mean() * 100:.3f} %")
+            ok &= d.max() <= 1
+    return ok
+
+
 if __name__ == "__main__":
-    sys.exit(0 if {"coef": coef}[sys.argv[1]](*sys.argv[2:]) else 1)
+    sys.exit(0 if {"coef": coef, "rgb": rgb}[sys.argv[1]](*sys.argv[2:]) else 1)

@@ -1,6 +1,7 @@
 // hdz_replay: run the native HDZero decoder over files on a PC.
 //
 //   hdz_replay --coef-from-bits CELLS_FILE FRAME OUT_PREFIX   coefficients of one frame of a picture-stream dump
+//   hdz_replay --from-bits CELLS_FILE [--frame N]             RGBX frames (960 x 720 x 4) of a dump to stdout
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -49,9 +50,28 @@ int coef_from_bits(const char *cells_file, long frame, const std::string &prefix
   return 0;
 }
 
+int from_bits(const char *cells_file, long only) {
+  FILE *f = std::fopen(cells_file, "rb");
+  if (!f) die("cannot open ", cells_file);
+  std::vector<uint8_t> cells(hdz::STREAM), rgbx(size_t(hdz::W) * hdz::H * 4);
+  if (only >= 0 && std::fseek(f, long(only * hdz::STREAM), SEEK_SET) != 0) die("no such frame in ", cells_file);
+  long n = 0;
+  while (std::fread(cells.data(), 1, hdz::STREAM, f) == hdz::STREAM) {
+    hdz::decode_frame(cells.data(), cells.size(), rgbx.data());
+    if (std::fwrite(rgbx.data(), 1, rgbx.size(), stdout) != rgbx.size()) die("cannot write frames");
+    n++;
+    if (only >= 0) break;
+  }
+  std::fclose(f);
+  if (n == 0) die("no such frame in ", cells_file);
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
   if (argc == 5 && !std::strcmp(argv[1], "--coef-from-bits")) return coef_from_bits(argv[2], std::atol(argv[3]), argv[4]);
-  die("usage: hdz_replay --coef-from-bits CELLS_FILE FRAME OUT_PREFIX");
+  if ((argc == 3 || (argc == 5 && !std::strcmp(argv[3], "--frame"))) && !std::strcmp(argv[1], "--from-bits"))
+    return from_bits(argv[2], argc == 5 ? std::atol(argv[4]) : -1);
+  die("usage: hdz_replay --coef-from-bits CELLS_FILE FRAME OUT_PREFIX | --from-bits CELLS_FILE [--frame N]");
 }
