@@ -15,12 +15,12 @@ double bessel_i0(double x) {
 
 }  // namespace
 
-// Kaiser-windowed sinc at UP x 40 MS/s: passband to 11.7 MHz (the outermost carrier), cutoff 13.3 MHz, 60 dB
-// stopband from about 14.9 MHz, so nothing aliases onto the occupied band (27 - 11.7 = 15.3 MHz).
+// Kaiser-windowed sinc at UP x 40 MS/s: passband to 11.7 MHz (the outermost carrier), cutoff 13.3 MHz, 55 dB
+// stopband from about 15 MHz, so nothing aliases onto the occupied band (27 - 11.7 = 15.3 MHz).
 Resampler::Resampler(double offset_hz)
     : h_(size_t(UP) * TAPS), re_(TAPS - 1 + BLOCK), im_(TAPS - 1 + BLOCK), cycles_per_sample_(-offset_hz / 40e6) {
   const int len = UP * TAPS;
-  const double fs = 40e6 * UP, fc = 13.3e6 / fs, beta = 5.65, mid = (len - 1) / 2.0;
+  const double fs = 40e6 * UP, fc = 13.3e6 / fs, beta = 5.1, mid = (len - 1) / 2.0;
   std::vector<double> p(len);
   double sum = 0;
   for (int j = 0; j < len; j++) {

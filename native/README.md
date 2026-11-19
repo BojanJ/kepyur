@@ -107,11 +107,29 @@ Averaging length against agreement (cells equal outside the notch); it is not wh
 65536 pairs) and prints the best speed and the time per stage. Single thread, release build, this PC; on
 `r1-g12` (2.0 s, 119 frames):
 
-| step | speed | resample | sync + FFT | equalize + demap | block decode | colour |
-|---|---|---|---|---|---|---|
-| baseline | 0.5 × | 30.8 % | 25.7 % | 28.8 % | 9.8 % | 4.0 % |
-| 1: `-ffast-math` on `dsp/` (as kepyur; complex multiplies inline) | 0.7 × | 22.9 % | 29.6 % | 25.8 % | 13.8 % | 6.7 % |
-| 2: resampler mixes 8 samples at a time (re-synced at absolute multiples of 4096), filters from a linear float buffer | 0.8 × | 13.7 % | 33.2 % | | | |
+| round | change | speed | resample | sync + FFT | equalize + demap | block decode | colour |
+|---|---|---|---|---|---|---|---|
+| baseline | | 0.5 × | 1.29 s | 1.07 s | 1.20 s | 0.41 s | 0.17 s |
+| 1 | `-ffast-math` on `dsp/` (as kepyur's; complex multiplies inline, float sums vectorise) | 0.7 × | 0.67 | 0.87 | 0.76 | 0.40 | 0.20 |
+| 2 | resampler: mixes 8 samples at a time (re-synced at absolute multiples of 4096), filters from a linear float buffer | 0.8 × | 0.35 | 0.86 | | | |
+| 3 | rotators instead of a sin / cos per bin (window ramp, pilot correction, channel) | 0.9 × | 0.35 | 0.71 | 0.50 | 0.40 | 0.19 |
+| 4 | radix-4 Stockham FFT, table twiddles | 1.0 × | 0.36 | 0.53 | | | |
+| 5 | one 8-lane rotator helper for the oscillator, the ramp and the pilot correction | 1.0 × | 0.35 | 0.45 | 0.50 | | |
+| 6 | equalize: branch-free decisions, `norm < 0.64` for `abs < 0.8`, reciprocal | 1.2 × | 0.35 | 0.45 | 0.32 | | |
+| 7 | IDCT as a sum of basis images over the nonzero coefficients (≈ 12 luma, 5 chroma of 64); colour stored as one 32-bit word | 1.2 × | | | | 0.38 | 0.08 |
+| 8 | bit fields cut from packed words: no gain, reverted | 1.2 × | | | | 0.38 | |
+| 9 | rotator lanes as split re / im arrays: slower (0.55 s), reverted | 1.2 × | | 0.55 | | | |
+| 10 | resampler 40 taps per phase (Kaiser 55 dB; 81 dB at 15 MHz) instead of 48 | **1.3 ×** | 0.32 | 0.45 | 0.33 | 0.38 | 0.09 |
+
+Stopped after rounds 8–10 gained under 5 % each (the plan's rule), at **1.3 × real time** on one core of this
+PC with plain SSE2 code (no `-march`), against the 4 × target. Tried and not kept: a sparse IDCT that cuts the
+loops to the nonzero rows and columns (slower: the cut loops stop vectorising), a 32-tap resampler (misses 45
+dB at 15 MHz). Where the rest is (perf, round 10): resampler ≈ 20 %, `decode_frame` ≈ 19 % (IDCT, coefficient
+parse ≈ 0.18 s of it), equalize ≈ 14 %, FFT ≈ 10 %, the rotators ≈ 10 %, `atan2` in the pilot fit ≈ 3 %. Not
+tried, in the order they look worth it: hand-written SIMD with NEON and SSE paths for the resampler's dot
+products and the FFT butterflies; fusing the per-symbol passes over the 1024 bins (rotate, equalize, decide)
+into one; parsing the block stream straight from the cells instead of through 88-byte bit arrays; and, outside
+this measure, splitting the stages over two threads (the caller owns threads).
 
 ## How the front end works
 

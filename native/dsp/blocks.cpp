@@ -37,31 +37,30 @@ int group(const Bits &x, int p, int32_t *out, int first, int cnt, int v, int32_t
   return p + cnt + cnt * v;
 }
 
-// thumb.DCT: orthonormal 8-point DCT-II basis, DCT[k][n].
+// thumb._idct as a sum of basis images: s = sum over zigzag k of coef[k] x B_k, B_k[i][j] = DCT[v][i] DCT[u][j]
+// with (v, u) = ZIGZAG[k] and DCT thumb's orthonormal 8-point basis. Blocks carry about 12 (luma) and 5 (chroma)
+// nonzero coefficients of 64, so this beats the dense transform.
 struct Basis {
-  float m[8][8];
+  float b[64][64];
   Basis() {
+    double d[8][8];
     for (int k = 0; k < 8; k++)
-      for (int n = 0; n < 8; n++) m[k][n] = float(std::sqrt(2.0 / 8) * std::cos(M_PI * (n + 0.5) * k / 8) / (k ? 1 : std::sqrt(2.0)));
+      for (int n = 0; n < 8; n++) d[k][n] = std::sqrt(2.0 / 8) * std::cos(M_PI * (n + 0.5) * k / 8) / (k ? 1 : std::sqrt(2.0));
+    for (int k = 0; k < 64; k++)
+      for (int i = 0; i < 8; i++)
+        for (int j = 0; j < 8; j++) b[k][8 * i + j] = float(d[ZIGZAG[k].v][i] * d[ZIGZAG[k].u][j]);
   }
 };
-const Basis DCT;
 
-// thumb._idct: zigzag coefficients -> 8 x 8 samples, s[i][j] = sum DCT[v][i] c[v][u] DCT[u][j], times scale.
+const Basis B;
+
 void idct(const int32_t coef[64], float scale, float s[8][8]) {
-  float c[8][8] = {}, t[8][8];
-  for (int k = 0; k < 64; k++) c[ZIGZAG[k].v][ZIGZAG[k].u] = float(coef[k]) * scale;
-  for (int v = 0; v < 8; v++)
-    for (int j = 0; j < 8; j++) {
-      float a = 0;
-      for (int u = 0; u < 8; u++) a += c[v][u] * DCT.m[u][j];
-      t[v][j] = a;
-    }
-  for (int i = 0; i < 8; i++)
-    for (int j = 0; j < 8; j++) {
-      float a = 0;
-      for (int v = 0; v < 8; v++) a += DCT.m[v][i] * t[v][j];
-      s[i][j] = a;
+  float *o = &s[0][0];
+  for (int n = 0; n < 64; n++) o[n] = 0;
+  for (int k = 0; k < 64; k++)
+    if (coef[k]) {
+      const float a = float(coef[k]) * scale, *bk = B.b[k];
+      for (int n = 0; n < 64; n++) o[n] += a * bk[n];
     }
 }
 
@@ -161,9 +160,11 @@ void decode_frame(const uint8_t *cells, size_t n_cells, uint8_t *rgbx, Profile *
     const double t1 = prof ? now() : 0;
     for (int i = 0; i < 8; i++) {
       uint8_t *p = rgbx + (size_t(r) * 8 + i) * W * 4;
-      for (int x = 0; x < W; x++, p += 4) {
+      for (int x = 0; x < W; x++) {
         const float L = 128 + Y[i][x], cb = Cb[i][x >> 1], cr = Cr[i][x >> 1];
-        p[0] = clip(L + 1.402f * cr), p[1] = clip(L - 0.344f * cb - 0.714f * cr), p[2] = clip(L + 1.772f * cb), p[3] = 255;
+        const uint32_t px = uint32_t(clip(L + 1.402f * cr)) | uint32_t(clip(L - 0.344f * cb - 0.714f * cr)) << 8 |
+                            uint32_t(clip(L + 1.772f * cb)) << 16 | 0xffu << 24;
+        std::memcpy(p + 4 * x, &px, 4);  // R, G, B, 255 in memory order (little-endian)
       }
     }
     if (prof) prof->blocks += t1 - t0, prof->colour += now() - t1;

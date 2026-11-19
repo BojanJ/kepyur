@@ -15,7 +15,7 @@ class Resampler {
   // State carries across calls: any chunking gives the same output. Returns the number of values written.
   size_t process(const int16_t *iq, size_t pairs, std::complex<float> *out);
 
-  static constexpr int UP = 27, DOWN = 40, TAPS = 48;  // taps per polyphase branch
+  static constexpr int UP = 27, DOWN = 40, TAPS = 40;  // taps per polyphase branch
 
  private:
   void resync();

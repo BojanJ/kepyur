@@ -134,6 +134,21 @@ void fft() {
   for (int n = 0; n < 1024; n++) x[n] = std::polar(1.0f, float(2 * M_PI * 5 * n / 1024));
   hdz::fft1024(x.data());
   for (int k = 0; k < 1024; k++) assert(k == 5 ? std::abs(x[k] - cf(1024, 0)) < 1e-2f : std::abs(x[k]) < 1e-2f);
+  // random input against a direct DFT
+  std::mt19937 rng(3);
+  std::normal_distribution<float> g;
+  std::vector<cf> in(1024);
+  for (auto &v : in) v = {g(rng), g(rng)};
+  x = in;
+  hdz::fft1024(x.data());
+  double worst = 0;
+  for (int k = 0; k < 1024; k++) {
+    std::complex<double> a = 0;
+    for (int n = 0; n < 1024; n++) a += std::complex<double>(in[n]) * std::polar(1.0, -2 * M_PI * double((size_t(k) * n) % 1024) / 1024);
+    worst = std::max(worst, std::abs(a - std::complex<double>(x[k])));
+  }
+  std::printf("fft: worst error against a direct DFT %.2e (values about 32)\n", worst);
+  assert(worst < 1e-3);
   // DATA_CELL: 823 picture cells per symbol, 824 in pilot phase 3 (its scattered pilot falls in the centre gap)
   for (int p = 0; p < 4; p++) {
     int n = 0;

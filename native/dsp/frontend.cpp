@@ -27,7 +27,7 @@ struct Layout {
   int pil[24];
   int comb[112];   // ofdm.COMB: K = 4 mod 8, |K| <= 444, ascending
   uint8_t data[N], scale[N], all_data[N], band[N];
-  int occupied[N], n_occupied = 0, hole[16], n_hole = 0;
+  int occupied[N], n_occupied = 0, hole[16], n_hole = 0, n_scale = 0, n_data = 0, n_all_data = 0;
   uint8_t g[16];   // 16QAM point -> the four stream bits before the XOR (thumb.stream_bits)
   Layout() {
     for (int i = 0; i < 24; i++) pil[i] = bin(PILOTS[i]);
@@ -41,6 +41,7 @@ struct Layout {
       scale[j] = data[j] && ((k % 8) + 8) % 8 != 4;                // equalize's scale set
       all_data[j] = DATA_CELL[0][j] & DATA_CELL[1][j] & DATA_CELL[2][j] & DATA_CELL[3][j];
       if (band[j] && !(k >= -8 && k <= 3)) occupied[n_occupied++] = k;
+      n_scale += scale[j], n_data += data[j], n_all_data += all_data[j];
       if (k >= -8 && k <= 3 && k != 0) hole[n_hole++] = k;
     }
     for (int q = 0; q < 16; q++) {
@@ -55,8 +56,25 @@ double now() { return std::chrono::duration<double>(std::chrono::steady_clock::n
 
 double wrap(double a) { return a - 2 * M_PI * std::floor((a + M_PI) / (2 * M_PI)); }
 
-int level(float v) { return (v > -0.67f) + (v > 0) + (v > 0.67f); }  // ofdm.decide, per axis
-float level_value(int l) { static const float v[4] = {-0.894f, -0.447f, 0.447f, 0.894f}; return v[l]; }
+// dst[i] = src[i] * exp(i (a + b i)) for i < n (in place allowed): 8 independent rotators stepping 8 at a time,
+// re-seeded every 256 (no drift; vectorises where one chained rotator cannot)
+void spin(const cf *src, cf *dst, int n, double a, double b) {
+  cf base[8];
+  for (int l = 0; l < 8; l++) base[l] = std::polar(1.0f, float(b * l));
+  const cf st = std::polar(1.0f, float(8 * b));
+  for (int i0 = 0; i0 < n; i0 += 256) {
+    const cf r0 = std::polar(1.0f, float(std::remainder(a + b * i0, 2 * M_PI)));
+    cf r[8];
+    for (int l = 0; l < 8; l++) r[l] = r0 * base[l];
+    const int m = std::min(256, n - i0);
+    int i = 0;
+    for (; i + 8 <= m; i += 8) {
+      for (int l = 0; l < 8; l++) dst[i0 + i + l] = src[i0 + i + l] * r[l];
+      for (int l = 0; l < 8; l++) r[l] *= st;
+    }
+    for (int l = 0; i < m; i++, l++) dst[i0 + i] = src[i0 + i] * r[l];
+  }
+}
 
 }  // namespace
 
@@ -181,16 +199,16 @@ void FrontEnd::fft_symbol(double start, cf *z) {
   const double frac = w - double(i);
   nco_phase_ = wrap(nco_phase_ + 2 * M_PI * cfo_ * (double(i) - nco_at_) / FS);
   nco_at_ = double(i);
-  cf rot = std::polar(1.0f, float(-nco_phase_));
-  const cf step = std::polar(1.0f, float(-2 * M_PI * cfo_ / FS));
-  for (int n = 0; n < N; n++, rot *= step) fft_buf_[n] = at(i + n) * rot;
+  const uint64_t at0 = i & (RING - 1), first = std::min<uint64_t>(N, RING - at0);  // the ring may wrap
+  std::copy(&ring_[at0], &ring_[at0] + first, fft_buf_.data());
+  std::copy(ring_.data(), ring_.data() + (N - first), fft_buf_.data() + first);
+  spin(fft_buf_.data(), fft_buf_.data(), N, -nco_phase_, -2 * M_PI * cfo_ / FS);
   fft1024(fft_buf_.data());
-  // window `frac - BACK` samples off the prefix's end: undo its phase ramp; then fftshift (bin j = carrier j - 513)
+  // window `frac - BACK` samples off the prefix's end: undo its phase ramp; then fftshift (bin j = carrier j - 513,
+  // natural frequency j - 512)
   const double ph = 2 * M_PI * (frac - BACK) / N;
-  for (int j = 0; j < N; j++) {
-    const int nat = (j + 512) & (N - 1), k = nat < N / 2 ? nat : nat - N;
-    z[j] = fft_buf_[nat] * std::polar(1.0f, float(ph * k));
-  }
+  spin(fft_buf_.data() + N / 2, z, N / 2, -ph * N / 2, ph);
+  spin(fft_buf_.data(), z + N / 2, N / 2, 0, ph);
 }
 
 void FrontEnd::track(const FrameFn &on_frame) {
@@ -231,7 +249,9 @@ void FrontEnd::track(const FrameFn &on_frame) {
       unlock();
       return;
     }
-    for (int j = 0; j < N; j++) e[j] = LAY.band[j] ? e[j] * std::polar(1.0f, float(-(c + g * carrier(j)))) : cf(0);
+    spin(e, e, N, -(c + g * carrier(0)), -g);  // e * exp(-i (c + g K)); then only the band
+    std::fill(e, e + bin(-444), cf(0));
+    std::fill(e + bin(444) + 1, e + N, cf(0));
     for (int i = 0; i < 24; i++) pref_[i] += (e[LAY.pil[i]] - pref_[i]) * (1.0f / 64);
 
     // the transmitter's centre sits one carrier above ours (ofdm.K), so the pilots turn by 2 pi x (window advance)
@@ -289,13 +309,13 @@ bool FrontEnd::equalize_symbol() {
     prev = a;
     rot_[n] = float(a / 2);
   }
-  for (int j = 0; j < N; j++) {
-    if (!LAY.band[j]) continue;
-    const float x = float(carrier(j) + 444) / 8;
-    const int n = std::min(111, int(x));
-    const float t = x - float(n), am = n < 111 ? amp_[n] + t * (amp_[n + 1] - amp_[n]) : amp_[n],
-                ro = n < 111 ? rot_[n] + t * (rot_[n + 1] - rot_[n]) : rot_[n];
-    eq_[j] = e1[j] / (am + 1e-30f) * std::polar(1.0f, -ro);
+  // linear in between comb carriers (np.interp), amplitude and angle: one rotator per gap of 8 carriers
+  for (int n = 0; n < 112; n++) {
+    const int j0 = bin(-444 + 8 * n), len = n < 111 ? 8 : 1;
+    const float da = n < 111 ? (amp_[n + 1] - amp_[n]) / 8 : 0, dr = n < 111 ? (rot_[n + 1] - rot_[n]) / 8 : 0;
+    cf r = std::polar(1.0f, -rot_[n]);
+    const cf step = std::polar(1.0f, -dr);
+    for (int i = 0; i < len; i++, r *= step) eq_[j0 + i] = e1[j0 + i] * r * (1.0f / (amp_[n] + da * float(i) + 1e-30f));
   }
   // the 180 degrees, by the continual pilots' signs, below and above the centre
   for (int half = 0; half < 2; half++) {
@@ -304,30 +324,30 @@ bool FrontEnd::equalize_symbol() {
     if (vote < 0)
       for (int j = half ? 514 : 0; j < (half ? N : 513); j++) eq_[j] = -eq_[j];
   }
-  double pw = 0;
-  int np_ = 0;
-  for (int j = 0; j < N; j++)
-    if (LAY.scale[j]) pw += std::norm(eq_[j]), np_++;
-  pw /= np_;
+  float pw = 0;
+  for (int j = 0; j < N; j++) pw += LAY.scale[j] ? std::norm(eq_[j]) : 0.0f;
+  pw /= LAY.n_scale;
   pow_avg_ = s == 0 ? pw : pow_avg_ + (pw - pow_avg_) / 64;
   const float sc = float(1 / std::sqrt(pow_avg_));
-  int low = 0, nd = 0, inner = 0, na = 0;
-  double err = 0;
+  // decisions (ofdm.decide), and per symbol: low-amplitude share over ofdm.DATA (frame_starts), inner-point share
+  // over the cells every phase carries (picture_symbols), error to the nearest point (the status's evm)
+  int low = 0, inner = 0;
+  float err = 0;
   uint8_t q[N];
   for (int j = 0; j < N; j++) {
-    if (!LAY.band[j]) continue;
-    const cf d = eq_[j] * sc;
-    const int li = level(d.real()), lq = level(d.imag());
+    const float re = eq_[j].real() * sc, im = eq_[j].imag() * sc;
+    const int li = (re > -0.67f) + (re > 0) + (re > 0.67f), lq = (im > -0.67f) + (im > 0) + (im > 0.67f);
     q[j] = uint8_t(4 * li + lq);
-    if (LAY.data[j]) low += std::abs(d) < 0.8f, nd++;
-    if (LAY.all_data[j]) {
-      inner += (li == 1 || li == 2) && (lq == 1 || lq == 2), na++;
-      err += std::norm(d - cf(level_value(li), level_value(lq)));
-    }
+    low += LAY.data[j] & (re * re + im * im < 0.64f);
+    const bool a = LAY.all_data[j];
+    inner += a & (li == 1 || li == 2) & (lq == 1 || lq == 2);
+    const float er = re - std::copysign(std::abs(re) > 0.67f ? 0.894f : 0.447f, re), ei = im - std::copysign(std::abs(im) > 0.67f ? 0.894f : 0.447f, im);
+    err += a ? er * er + ei * ei : 0.0f;
   }
+  const int nd = LAY.n_data, na = LAY.n_all_data;
   const bool special = low < 0.1 * nd, picture = inner >= 0.1 * na;
   if (low > 0.1 * nd) {  // ofdm.py's constellation error: symbols with inner-ring points
-    const double e = err / na;
+    const double e = double(err) / na;
     evm_acc_ = have_evm_ ? evm_acc_ + (e - evm_acc_) / 256 : e;
     have_evm_ = true;
   }
