@@ -8,7 +8,7 @@ endif()
 set(HDZ_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/..)
 
 # ---- DSP: no hardware, no file access ----
-set(HDZ_DSP_SOURCES dsp/tables.cpp dsp/blocks.cpp)
+set(HDZ_DSP_SOURCES dsp/tables.cpp dsp/blocks.cpp dsp/resample.cpp)
 add_library(hdz_dsp STATIC ${HDZ_DSP_SOURCES})
 target_include_directories(hdz_dsp PUBLIC dsp)
 target_compile_options(hdz_dsp PRIVATE -O3 -Wall -Wextra)

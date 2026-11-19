@@ -1,10 +1,13 @@
 // hdz_unit: C++ unit tests, plain asserts; exit code 0 = pass. Built under ASan + UBSan (HDZ_SANITIZE).
 #include <cassert>
+#include <cmath>
+#include <complex>
 #include <cstdio>
 #include <random>
 #include <vector>
 
 #include "blocks.h"
+#include "resample.h"
 #include "hdz.h"
 #include "tables.h"
 
@@ -44,6 +47,72 @@ void decode_garbage() {
   assert(grey == size_t(hdz::W) * hdz::H);
 }
 
+using cf = std::complex<float>;
+constexpr double OFFSET = -1.98e6;
+
+// int16 tone of amplitude 8000 at `hz` (40 MS/s), `pairs` long.
+std::vector<int16_t> tone(double hz, size_t pairs) {
+  std::vector<int16_t> iq(2 * pairs);
+  for (size_t n = 0; n < pairs; n++) {
+    double a = 2 * M_PI * std::fmod(hz / 40e6 * double(n), 1.0);
+    iq[2 * n] = int16_t(std::lround(8000 * std::cos(a))), iq[2 * n + 1] = int16_t(std::lround(8000 * std::sin(a)));
+  }
+  return iq;
+}
+
+std::vector<cf> resample(const std::vector<int16_t> &iq, size_t chunk) {
+  hdz::Resampler r(OFFSET);
+  const size_t pairs = iq.size() / 2;
+  std::vector<cf> out(pairs * 27 / 40 + 2 + pairs / chunk * 2);
+  size_t n = 0;
+  for (size_t at = 0; at < pairs; at += chunk) n += r.process(&iq[2 * at], std::min(chunk, pairs - at), &out[n]);
+  out.resize(n);
+  return out;
+}
+
+// Peak bin of a Hann-windowed 4096-point DFT at 27 MS/s, as a frequency in Hz.
+double peak_hz(const std::vector<cf> &y, size_t from) {
+  constexpr int M = 4096;
+  std::vector<std::complex<double>> tw(M);
+  for (int k = 0; k < M; k++) tw[k] = std::polar(1.0, -2 * M_PI * k / M);
+  int best = 0;
+  double best_p = -1;
+  for (int k = 0; k < M; k++) {
+    std::complex<double> a = 0;
+    for (int n = 0; n < M; n++) a += std::complex<double>(y[from + n]) * (0.5 - 0.5 * std::cos(2 * M_PI * n / M)) * tw[size_t(k) * n % M];
+    if (std::norm(a) > best_p) best_p = std::norm(a), best = k;
+  }
+  return (best < M / 2 ? best : best - M) * 27e6 / M;
+}
+
+double rms(const std::vector<cf> &y, size_t from) {
+  double s = 0;
+  for (size_t n = from; n < y.size(); n++) s += std::norm(y[n]);
+  return std::sqrt(s / double(y.size() - from));
+}
+
+void resampler() {
+  const double want = 8000.0 / 32768;
+  for (double f : {0.0, 5e6, -5e6, 11.5e6, -11.5e6}) {
+    auto y = resample(tone(OFFSET + f, 20000), 20000);
+    const double hz = peak_hz(y, 2000), db = 20 * std::log10(rms(y, 2000) / want);
+    std::printf("resampler: tone %+.1f MHz -> %+.3f MHz, %+.3f dB\n", f / 1e6, hz / 1e6, db);
+    assert(std::abs(hz - f) <= 27e6 / 4096 && std::abs(db) <= 0.2);
+  }
+  auto y = resample(tone(OFFSET + 15e6, 20000), 20000);
+  const double db = 20 * std::log10(rms(y, 2000) / want);
+  std::printf("resampler: tone +15 MHz -> %.1f dB\n", db);
+  assert(db <= -45);
+  const auto iq = tone(OFFSET + 3.1e6, 1000000);
+  const auto whole = resample(iq, iq.size());
+  assert(whole.size() + 1 >= 675000 && whole.size() <= 675001);
+  for (size_t chunk : {size_t(1), size_t(7), size_t(4096)}) {
+    const auto part = resample(iq, chunk);
+    assert(part.size() == whole.size());
+    for (size_t n = 0; n < whole.size(); n++) assert(std::abs(part[n] - whole[n]) <= 1e-6f);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -51,6 +120,7 @@ int main() {
   assert(hdz::W == 960 && hdz::H == 720 && hdz::ROWS * 8 == hdz::H && hdz::UNITS * 16 == hdz::W);
   blocks_garbage();
   decode_garbage();
+  resampler();
   std::puts("unit ok");
   return 0;
 }
