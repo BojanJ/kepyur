@@ -67,6 +67,7 @@ hdz_replay spike/rec/r1-g12.cs16 --frames | ffplay -f rawvideo -pixel_format rgb
 | `chunks` | `push` in chunks of 1, 4097, 65536 pairs | identical frames |
 | `noise` | `off-r1` (VTX off): no lock, no frame, exit 0 | pass |
 | `offset` | `r1-g12` with `--offset 1.0e6` (3 MHz wrong) | no lock, no frame |
+| `stress` | made-up long recordings (`spike/make_stress.py` → `spike/out/stress/`): every frame equals one of the `r1-g12` run | see below |
 
 `frontend`, cells equal outside the notch (`--avg 8`); the bar is 99.9 % or the Python's agreement with itself
 where that is lower (`tests/python_self.py`: the same frames decoded from chunks shifted by 0.13 s):
@@ -90,6 +91,15 @@ Averaging length against agreement (cells equal outside the notch); it is not wh
 |---|---|---|---|---|
 | gratings-22 | 99.678 % | 99.708 % | 99.711 % | 99.713 % |
 | colours (all matched frames) | 98.276 % | 98.742 % | 98.904 % | 98.945 % |
+
+`stress` (about 90 s), against the tool's `r1-g12` run (119 frames, clock −10.2 ppm, carrier −1 942 601 Hz):
+
+| recording | frames | worst match | status at the end |
+|---|---|---|---|
+| loop (`r1-g12` × 5, a timing / phase jump at each seam) | 595 (need 480) | 99.994 % | 1 frame dropped per seam (the one cut by it); lock back before the next frame |
+| ppm+20 | 119 | 99.987 % | clock +9.8 ppm |
+| ppm−20 | 119 | 99.985 % | clock −30.2 ppm |
+| ramp (`r1-g12` × 2, carrier 0 → +40 kHz) | 238 (need 198) | 99.996 % | carrier −1 902 621 Hz (+40.0 kHz), 1 dropped at the seam |
 
 ## How the front end works
 

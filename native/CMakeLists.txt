@@ -38,3 +38,4 @@ add_test(NAME e2e COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test
 add_test(NAME chunks COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_frontend.py --chunks ${CMAKE_BINARY_DIR}/hdz_replay)
 add_test(NAME noise COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_frontend.py --noise ${CMAKE_BINARY_DIR}/hdz_replay)
 add_test(NAME offset COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_frontend.py --offset ${CMAKE_BINARY_DIR}/hdz_replay)
+add_test(NAME stress COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_stress.py ${CMAKE_BINARY_DIR}/hdz_replay)
