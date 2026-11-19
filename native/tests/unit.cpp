@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "blocks.h"
+#include "fft.h"
 #include "resample.h"
 #include "hdz.h"
 #include "tables.h"
@@ -113,6 +114,22 @@ void resampler() {
   }
 }
 
+void fft() {
+  std::vector<cf> x(1024, 0);
+  x[0] = 1;
+  hdz::fft1024(x.data());
+  for (auto v : x) assert(std::abs(v - cf(1, 0)) < 1e-5f);
+  for (int n = 0; n < 1024; n++) x[n] = std::polar(1.0f, float(2 * M_PI * 5 * n / 1024));
+  hdz::fft1024(x.data());
+  for (int k = 0; k < 1024; k++) assert(k == 5 ? std::abs(x[k] - cf(1024, 0)) < 1e-2f : std::abs(x[k]) < 1e-2f);
+  // DATA_CELL: 823 picture cells per symbol, 824 in pilot phase 3 (its scattered pilot falls in the centre gap)
+  for (int p = 0; p < 4; p++) {
+    int n = 0;
+    for (int j = 0; j < hdz::N; j++) n += hdz::DATA_CELL[p][j];
+    assert(n == (p == 3 ? 824 : 823));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -121,6 +138,7 @@ int main() {
   blocks_garbage();
   decode_garbage();
   resampler();
+  fft();
   std::puts("unit ok");
   return 0;
 }
