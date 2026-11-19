@@ -1,10 +1,12 @@
 #include "blocks.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
 #include "hdz.h"
+#include "frontend.h"
 #include "tables.h"
 
 namespace hdz {
@@ -126,12 +128,15 @@ void chroma_coefficients(const uint8_t bits[36], int32_t out[64]) {
   group(x, p, out, 8, 8, x.num(8, 2), CSTEP2);
 }
 
-void decode_frame(const uint8_t *cells, size_t n_cells, uint8_t *rgbx) {
+void decode_frame(const uint8_t *cells, size_t n_cells, uint8_t *rgbx, Profile *prof) {
   n_cells = std::min(n_cells, STREAM);
   uint8_t pad[UNIT], luma[2][88], chroma[2][36];
   int32_t coef[64];
   float y[2][8][8], c[2][8][8];
-  for (int r = 0; r < ROWS; r++)
+  float Y[8][W], Cb[8][W / 2], Cr[8][W / 2];  // one picture row of 8 lines
+  const auto now = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+  for (int r = 0; r < ROWS; r++) {
+    const double t0 = prof ? now() : 0;
     for (int u = 0; u < UNITS; u++) {
       const size_t at = (size_t(r) * UNITS + u) * UNIT;
       const uint8_t *unit = cells + at;
@@ -148,12 +153,21 @@ void decode_frame(const uint8_t *cells, size_t n_cells, uint8_t *rgbx) {
         idct(coef, 127.0f / 1920, c[j]);
       }
       for (int i = 0; i < 8; i++)
-        for (int x = 0; x < 16; x++) {
-          const float Y = 128 + y[x >> 3][i][x & 7], cb = c[0][i][x >> 1], cr = c[1][i][x >> 1];
-          uint8_t *p = rgbx + ((size_t(r) * 8 + i) * W + u * 16 + x) * 4;
-          p[0] = clip(Y + 1.402f * cr), p[1] = clip(Y - 0.344f * cb - 0.714f * cr), p[2] = clip(Y + 1.772f * cb), p[3] = 255;
+        for (int x = 0; x < 8; x++) {
+          Y[i][u * 16 + x] = y[0][i][x], Y[i][u * 16 + 8 + x] = y[1][i][x];
+          Cb[i][u * 8 + x] = c[0][i][x], Cr[i][u * 8 + x] = c[1][i][x];
         }
     }
+    const double t1 = prof ? now() : 0;
+    for (int i = 0; i < 8; i++) {
+      uint8_t *p = rgbx + (size_t(r) * 8 + i) * W * 4;
+      for (int x = 0; x < W; x++, p += 4) {
+        const float L = 128 + Y[i][x], cb = Cb[i][x >> 1], cr = Cr[i][x >> 1];
+        p[0] = clip(L + 1.402f * cr), p[1] = clip(L - 0.344f * cb - 0.714f * cr), p[2] = clip(L + 1.772f * cb), p[3] = 255;
+      }
+    }
+    if (prof) prof->blocks += t1 - t0, prof->colour += now() - t1;
+  }
 }
 
 }  // namespace hdz

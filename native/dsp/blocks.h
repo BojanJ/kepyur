@@ -16,6 +16,8 @@ void chroma_coefficients(const uint8_t bits[36], int32_t out[64]);
 
 // One frame's picture stream (n_cells bytes, sending order) -> W x H x 4 bytes R, G, B, 255 (thumb.rgb, within +-1).
 // Cells past n_cells, and the 10 unsent units of the last row, decode as zero bits.
-void decode_frame(const uint8_t *cells, size_t n_cells, uint8_t *rgbx);
+// prof (optional): seconds spent in the blocks (parse + inverse DCT) and in the colour conversion are added to it.
+struct Profile;
+void decode_frame(const uint8_t *cells, size_t n_cells, uint8_t *rgbx, Profile *prof = nullptr);
 
 }  // namespace hdz

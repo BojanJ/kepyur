@@ -8,13 +8,19 @@ Decoder::Decoder(Options o)
     : fe_(o.offset_hz, o.avg_cycles),
       rgbx_(size_t(W) * H * 4),
       on_cells_([this](const uint8_t *cells, size_t n) {
-        decode_frame(cells, n, rgbx_.data());
+        decode_frame(cells, n, rgbx_.data(), &prof_);
         (*on_frame_)(rgbx_.data());
       }) {}
 
 void Decoder::push(const int16_t *iq, size_t pairs, const FrameFn &on_frame) {
   on_frame_ = &on_frame;
   fe_.push(iq, pairs, on_cells_);
+}
+
+Profile Decoder::profile() const {
+  Profile p = fe_.profile();
+  p.blocks = prof_.blocks, p.colour = prof_.colour;
+  return p;
 }
 
 }  // namespace hdz

@@ -19,6 +19,11 @@ struct Status {
   uint64_t frames, dropped;
 };
 
+// Seconds spent per stage (hdz_replay --bench).
+struct Profile {
+  double resample = 0, sync_fft = 0, equalize = 0, blocks = 0, colour = 0;
+};
+
 class FrontEnd {
  public:
   using FrameFn = std::function<void(const uint8_t *cells, size_t n_cells)>;
@@ -29,6 +34,7 @@ class FrontEnd {
   // whole picture were received while locked.
   void push(const int16_t *iq, size_t pairs, const FrameFn &on_frame);
   Status status() const;
+  const Profile &profile() const { return prof_; }
 
  private:
   using cf = std::complex<float>;
@@ -37,6 +43,7 @@ class FrontEnd {
   void track(const FrameFn &on_frame);
   void fft_symbol(double start, cf *z);  // the symbol whose cyclic prefix starts at `start` -> bins in ofdm.K order
   void equalize_out(const FrameFn &on_frame);
+  bool equalize_symbol();  // true when it completed a frame
   void unlock();
   cf at(uint64_t a) const { return ring_[a & (RING - 1)]; }
 
@@ -86,6 +93,7 @@ class FrontEnd {
   size_t n_cells_ = 0;
 
   // status
+  Profile prof_;
   uint64_t frames_ = 0, dropped_ = 0;
   double evm_acc_ = 0;
   bool have_evm_ = false;

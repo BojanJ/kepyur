@@ -1,6 +1,8 @@
 // hdz_replay: run the native HDZero decoder over files on a PC.
 //
 //   hdz_replay --coef-from-bits CELLS_FILE FRAME OUT_PREFIX   coefficients of one frame of a picture-stream dump
+//   hdz_replay REC.cs16 --bench [--offset HZ] [--avg N] [--chunk PAIRS]
+//       load the recording into memory, decode it three times, print the best speed and the time per stage
 //   hdz_replay --from-bits CELLS_FILE [--frame N]             RGBX frames (960 x 720 x 4) of a dump to stdout
 //   hdz_replay REC.cs16 [--offset HZ] [--start S] [--seconds S] [--avg N] [--chunk PAIRS] [--frames | --bits OUT]
 //       decode a 40 MS/s recording, read and pushed in chunks of PAIRS (default 65536); prints the status and the
@@ -79,7 +81,7 @@ struct Args {
   double offset = -1.98e6, start = 0, seconds = 1e30;
   int avg = 8;
   size_t chunk = 65536;
-  bool frames = false;
+  bool frames = false, bench = false;
 };
 
 void print_status(const hdz::Status &s, double speed, FILE *to) {
@@ -124,6 +126,37 @@ int replay(const Args &a) {
   return 0;
 }
 
+int bench(const Args &a) {
+  FILE *in = std::fopen(a.rec, "rb");
+  if (!in) die("cannot open ", a.rec);
+  std::vector<int16_t> iq;
+  int16_t buf[8192];
+  size_t got;
+  while ((got = std::fread(buf, 2, 8192, in)) > 0) iq.insert(iq.end(), buf, buf + got);
+  std::fclose(in);
+  const size_t pairs = iq.size() / 2;
+  double best = 1e30;
+  hdz::Profile prof;
+  hdz::Status st{};
+  for (int run = 0; run < 3; run++) {
+    hdz::Decoder dec({a.offset, a.avg});
+    uint64_t sink = 0;
+    const hdz::Decoder::FrameFn on_frame = [&](const uint8_t *rgbx) { sink += rgbx[0]; };
+    const auto t0 = std::chrono::steady_clock::now();
+    for (size_t at = 0; at < pairs; at += a.chunk) dec.push(&iq[2 * at], std::min(a.chunk, pairs - at), on_frame);
+    const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (wall < best) best = wall, prof = dec.profile(), st = dec.status();
+  }
+  print_status(st, double(pairs) / 40e6 / best, stdout);
+  const double parts[] = {prof.resample, prof.sync_fft, prof.equalize, prof.blocks, prof.colour};
+  const char *names[] = {"resample", "sync + FFT", "equalize + demap", "block decode", "colour"};
+  double sum = 0;
+  for (double p : parts) sum += p;
+  for (int i = 0; i < 5; i++) std::printf("  %-17s %5.1f %%  %.3f s\n", names[i], 100 * parts[i] / best, parts[i]);
+  std::printf("  %-17s %5.1f %%\n", "other", 100 * (best - sum) / best);
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -142,9 +175,10 @@ int main(int argc, char **argv) {
       else if (more && !std::strcmp(argv[i], "--bits")) a.bits = argv[++i];
       else if (more && !std::strcmp(argv[i], "--chunk")) a.chunk = size_t(std::max(1L, std::atol(argv[++i])));
       else if (!std::strcmp(argv[i], "--frames")) a.frames = true;
+      else if (!std::strcmp(argv[i], "--bench")) a.bench = true;
       else die("unknown argument ", argv[i]);
     }
-    return replay(a);
+    return a.bench ? bench(a) : replay(a);
   }
   die("usage: hdz_replay --coef-from-bits CELLS_FILE FRAME OUT_PREFIX | --from-bits CELLS_FILE [--frame N] | REC.cs16 [--offset HZ] [--start S] [--seconds S] [--avg N] [--chunk PAIRS] [--frames | --bits OUT]");
 }

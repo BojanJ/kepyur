@@ -101,6 +101,16 @@ Averaging length against agreement (cells equal outside the notch); it is not wh
 | ppm−20 | 119 | 99.985 % | clock −30.2 ppm |
 | ramp (`r1-g12` × 2, carrier 0 → +40 kHz) | 238 (need 198) | 99.996 % | carrier −1 902 621 Hz (+40.0 kHz), 1 dropped at the seam |
 
+## Speed
+
+`hdz_replay REC.cs16 --bench` loads the recording into memory, decodes it three times (fresh `Decoder`, chunks of
+65536 pairs) and prints the best speed and the time per stage. Single thread, release build, this PC; on
+`r1-g12` (2.0 s, 119 frames):
+
+| step | speed | resample | sync + FFT | equalize + demap | block decode | colour |
+|---|---|---|---|---|---|---|
+| baseline | 0.5 × | 30.8 % | 25.7 % | 28.8 % | 9.8 % | 4.0 % |
+
 ## How the front end works
 
 - `Resampler`: mix the carrier to 0 Hz, 40 → 27 MS/s with a 27-phase polyphase FIR (48 taps per phase, Kaiser,

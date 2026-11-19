@@ -1,6 +1,7 @@
 #include "frontend.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -50,6 +51,8 @@ struct Layout {
 };
 const Layout LAY;
 
+double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
 double wrap(double a) { return a - 2 * M_PI * std::floor((a + M_PI) / (2 * M_PI)); }
 
 int level(float v) { return (v > -0.67f) + (v > 0) + (v > 0.67f); }  // ofdm.decide, per axis
@@ -78,7 +81,9 @@ FrontEnd::FrontEnd(double offset_hz, int avg_cycles)
 void FrontEnd::push(const int16_t *iq, size_t pairs, const FrameFn &on_frame) {
   while (pairs) {
     const size_t n = std::min<size_t>(pairs, 4096);
+    const double t0 = now();
     const size_t got = rs_.process(iq, n, rs_out_.data());
+    prof_.resample += now() - t0;
     for (size_t i = 0; i < got; i++) ring_[(ny_ + i) & (RING - 1)] = rs_out_[i];
     ny_ += got;
     iq += 2 * n, pairs -= n;
@@ -192,6 +197,7 @@ void FrontEnd::track(const FrameFn &on_frame) {
   while (locked_) {
     const double w = sym_t_ + CP - BACK;
     if (double(ny_) < w + N + 1) return;
+    const double t0 = now();
     cf *e = &win_[size_t(sym_in_ % avg_) * N];
     if (sym_in_ >= uint64_t(avg_)) {  // the symbol leaving the window takes its pilots with it
       const int ph = win_ph_[sym_in_ % avg_];
@@ -256,12 +262,20 @@ void FrontEnd::track(const FrameFn &on_frame) {
     win_ph_[sym_in_ % avg_] = uint8_t(ph);
     for (int n = ph; n < 112; n += 4) h2_sum_[n] += std::complex<double>(e[LAY.comb[n]] * e[LAY.comb[n]]), h2_cnt_[n]++;
     sym_in_++;
+    prof_.sync_fft += now() - t0;
     // the window holds symbols sym_in_ - avg_ .. sym_in_ - 1: equalize the one at its centre
     if (sym_in_ >= uint64_t(avg_ / 2)) equalize_out(on_frame);
   }
 }
 
 void FrontEnd::equalize_out(const FrameFn &on_frame) {
+  const double t0 = now();
+  const bool done = equalize_symbol();
+  prof_.equalize += now() - t0;
+  if (done) on_frame(cells_.data(), n_cells_);
+}
+
+bool FrontEnd::equalize_symbol() {
   const uint64_t s = sym_out_++;
   const cf *e1 = &win_[size_t(s % avg_) * N];
   const int ph = win_ph_[s % avg_];
@@ -327,15 +341,14 @@ void FrontEnd::equalize_out(const FrameFn &on_frame) {
     frame_start_ = s - 15;
     n_cells_ = 0;
   }
-  if (!in_frame_ || s < frame_start_ + 17) return;
+  if (!in_frame_ || s < frame_start_ + 17) return false;
   if (picture)
     for (int j = N - 1; j >= 0 && n_cells_ < STREAM; j--)
       if (DATA_CELL[ph][j]) cells_[n_cells_++] = LAY.g[q[j]] ^ LAY.g[XOR_PATTERN[ph][j]];
-  if (s == frame_start_ + FRAME - 1) {
-    in_frame_ = false;
-    frames_++;
-    on_frame(cells_.data(), n_cells_);
-  }
+  if (s != frame_start_ + FRAME - 1) return false;
+  in_frame_ = false;
+  frames_++;
+  return true;
 }
 
 Status FrontEnd::status() const {

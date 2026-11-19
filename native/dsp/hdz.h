@@ -31,12 +31,14 @@ class Decoder {
   explicit Decoder(Options o = {});
   void push(const int16_t *iq, size_t pairs, const FrameFn &on_frame);
   Status status() const { return fe_.status(); }
+  Profile profile() const;  // seconds per stage so far
 
  private:
   FrontEnd fe_;
   std::vector<uint8_t> rgbx_;
   const FrameFn *on_frame_ = nullptr;
   FrontEnd::FrameFn on_cells_;
+  Profile prof_;  // blocks and colour
 };
 
 }  // namespace hdz
