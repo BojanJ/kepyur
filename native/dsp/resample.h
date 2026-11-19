@@ -18,11 +18,15 @@ class Resampler {
   static constexpr int UP = 27, DOWN = 40, TAPS = 48;  // taps per polyphase branch
 
  private:
-  std::vector<float> h_;                     // UP x TAPS, branch-major, each branch newest-input first reversed
-  std::vector<std::complex<float>> line_;   // delay line, 2 x TAPS (each sample written twice: contiguous reads)
-  int pos_ = 0;                              // next write in line_
-  int frac_ = 0;                             // next output's position after the newest input, in 1 / UP input samples
-  std::complex<double> rot_, step_;          // mixer
+  void resync();
+  void mix1(const int16_t *iq);
+  void mix8(const int16_t *iq);
+  static constexpr int BLOCK = 4096;         // inputs mixed at a time; the mixer re-syncs at multiples of it
+  std::vector<float> h_;                     // UP x TAPS, branch-major, oldest input first
+  std::vector<float> re_, im_;               // mixed input: TAPS - 1 of history, then up to BLOCK new
+  int fill_ = TAPS - 1;                      // valid samples in re_ / im_
+  int64_t t_ = int64_t(UP) * (TAPS - 1);     // next output: UP x (index of its newest input) + its phase
+  float rr_[8], ri_[8], sr_, si_;            // mixer: one rotator per input n mod 8, each stepping 8 samples
   double cycles_per_sample_;
   uint64_t n_ = 0;                           // input samples so far
 };

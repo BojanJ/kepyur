@@ -110,6 +110,8 @@ Averaging length against agreement (cells equal outside the notch); it is not wh
 | step | speed | resample | sync + FFT | equalize + demap | block decode | colour |
 |---|---|---|---|---|---|---|
 | baseline | 0.5 × | 30.8 % | 25.7 % | 28.8 % | 9.8 % | 4.0 % |
+| 1: `-ffast-math` on `dsp/` (as kepyur; complex multiplies inline) | 0.7 × | 22.9 % | 29.6 % | 25.8 % | 13.8 % | 6.7 % |
+| 2: resampler mixes 8 samples at a time (re-synced at absolute multiples of 4096), filters from a linear float buffer | 0.8 × | 13.7 % | 33.2 % | | | |
 
 ## How the front end works
 
