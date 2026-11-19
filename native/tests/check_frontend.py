@@ -3,6 +3,10 @@
 
     check_frontend.py HDZ_REPLAY NAME...    cells of every frame both find, notch carriers 64-80 counted apart
     check_frontend.py --partial HDZ_REPLAY  r1-g12 cut in the middle of frames: no frame from a partial picture
+    check_frontend.py --e2e HDZ_REPLAY      --frames equals --from-bits of the same run's --bits, byte for byte
+    check_frontend.py --chunks HDZ_REPLAY   push in chunks of 1, 4097 and 65536 pairs: identical frames
+    check_frontend.py --noise HDZ_REPLAY    VTX off (off-r1): no lock, no frame, exit 0
+    check_frontend.py --offset HDZ_REPLAY   r1-g12 at a +3 MHz wrong offset: no lock, no frame
 
 A reference frame whose own pilot-phase sequence breaks the 4-symbol cycle (ofdm.pilot_phase misread a symbol,
 which shifts all its later cells by one) is wrong by construction and left out. The bar is 99.9 % of cells
@@ -104,7 +108,42 @@ def partial(tool):
     return good
 
 
+def frames(tool, rec, *extra):
+    """RGBX frames (bytes) and the status text of `hdz_replay REC --frames`."""
+    r = subprocess.run([tool, os.path.join(SPIKE, "rec", rec + ".cs16"), "--frames", *extra], capture_output=True, check=True)
+    return r.stdout, r.stderr.decode().strip()
+
+
+def e2e(tool):
+    with tempfile.TemporaryDirectory() as tmp:
+        bits = os.path.join(tmp, "bits")
+        subprocess.run([tool, os.path.join(SPIKE, "rec", "r1-g12.cs16"), "--bits", bits], check=True, capture_output=True)
+        want = subprocess.run([tool, "--from-bits", bits], check=True, capture_output=True).stdout
+    got, status = frames(tool, "r1-g12")
+    good = len(got) > 0 and got == want
+    print(f"e2e: {status} | {len(got) // (960 * 720 * 4)} frames, {'same' if good else 'DIFFERENT'} as --from-bits of --bits")
+    return good
+
+
+def chunks(tool):
+    runs = {c: frames(tool, "r1-g12", "--seconds", "0.3", "--chunk", c) for c in ("1", "4097", "65536")}
+    n = {c: len(f) // (960 * 720 * 4) for c, (f, _) in runs.items()}
+    good = n["65536"] >= 10 and runs["1"][0] == runs["65536"][0] and runs["4097"][0] == runs["65536"][0]
+    print(f"chunks: frames per chunk size {n}, {'identical' if good else 'DIFFERENT'}")
+    return good
+
+
+def no_lock(tool, rec, *extra):
+    r = subprocess.run([tool, os.path.join(SPIKE, "rec", rec + ".cs16"), *extra], capture_output=True, text=True)
+    status = r.stdout.strip()
+    good = r.returncode == 0 and " frames 0 " in " " + status and " locked 0 " in status
+    print(f"{rec} {' '.join(extra)}: exit {r.returncode} | {status} {'ok' if good else 'FAIL'}")
+    return good
+
+
 if __name__ == "__main__":
-    if sys.argv[1] == "--partial":
-        sys.exit(0 if partial(sys.argv[2]) else 1)
+    modes = {"--partial": partial, "--e2e": e2e, "--chunks": chunks, "--noise": lambda t: no_lock(t, "off-r1"),
+             "--offset": lambda t: no_lock(t, "r1-g12", "--offset", "1.0e6")}
+    if sys.argv[1] in modes:
+        sys.exit(0 if modes[sys.argv[1]](sys.argv[2]) else 1)
     sys.exit(0 if frontend(sys.argv[1], sys.argv[2:]) else 1)

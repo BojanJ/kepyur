@@ -1,0 +1,20 @@
+#include "hdz.h"
+
+#include "blocks.h"
+
+namespace hdz {
+
+Decoder::Decoder(Options o)
+    : fe_(o.offset_hz, o.avg_cycles),
+      rgbx_(size_t(W) * H * 4),
+      on_cells_([this](const uint8_t *cells, size_t n) {
+        decode_frame(cells, n, rgbx_.data());
+        (*on_frame_)(rgbx_.data());
+      }) {}
+
+void Decoder::push(const int16_t *iq, size_t pairs, const FrameFn &on_frame) {
+  on_frame_ = &on_frame;
+  fe_.push(iq, pairs, on_cells_);
+}
+
+}  // namespace hdz

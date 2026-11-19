@@ -1,0 +1,110 @@
+# kepyur-hd native decoder
+
+C++20 library that turns 40 MS/s IQ samples of an HDZero VTX into 960 × 720 RGBX frames, and the desktop
+tool `hdz_replay` that runs it over `.cs16` recordings. A port of the Python spike (`spike/thumb.py`,
+`spike/ofdm.py`), checked against it. Design: `docs/superpowers/specs/2026-11-20-native-decoder-design.md`.
+
+```
+samples ─▶ front end (dsp/frontend) ─▶ picture stream, 1 byte per cell ─▶ block decoder (dsp/blocks) ─▶ RGBX
+```
+
+`dsp/` has no hardware and no file access (droppable into kepyur's `native/` tree); `tools/` holds the
+desktop program; `tests/` the checks.
+
+## Build and test
+
+```
+nix-shell --run 'cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release && cmake --build native/build -j'
+nix-shell --run 'ctest --test-dir native/build --output-on-failure'
+```
+
+The checks read reference files from `spike/out/ref/`, written by the Python:
+
+```
+nix-shell --run 'cd spike && python3 export_ref.py r1-g12 colours gratings-22 edges-05 levels-10'
+```
+
+`spike/gen_tables.py` writes `dsp/tables.cpp` (checked in) from the Python's tables and `spike/xor_pattern.npy`.
+
+`ffmpeg` / `ffplay` from the user profile need `LD_LIBRARY_PATH` unset on this PC.
+
+## hdz_replay
+
+```
+hdz_replay REC.cs16 [--offset HZ] [--start S] [--seconds S] [--avg N] [--chunk PAIRS] [--frames | --bits OUT]
+hdz_replay --from-bits CELLS_FILE [--frame N]
+hdz_replay --coef-from-bits CELLS_FILE FRAME OUT_PREFIX
+```
+
+| flag | |
+|---|---|
+| `--offset HZ` | where the carrier sits in the recording (default −1.98e6, R1 tuned 5660 MHz) |
+| `--start S`, `--seconds S` | part of the recording to decode |
+| `--avg N` | scattered-pilot cycles (4 symbols each) the channel estimate averages, centred (default 8) |
+| `--chunk PAIRS` | IQ pairs per `push` (default 65536) |
+| `--frames` | RGBX frames to stdout, the text to stderr |
+| `--bits OUT` | the front end alone: each frame's picture stream (334 180 bytes) to OUT |
+| `--from-bits` | the block decoder alone, on such a dump (or `spike/out/ref/NAME.cells`) |
+| `--coef-from-bits` | the block parse alone: DCT coefficients of one frame |
+
+It prints `frames F locked L carrier C Hz clock P ppm evm E dB dropped D speed X x real time` (speed = wall
+time of `push` only, against pairs / 40e6).
+
+```
+hdz_replay spike/rec/r1-g12.cs16 --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 960x720 -framerate 60 -i -
+```
+
+## Checks (ctest) and their current numbers
+
+| test | what | now |
+|---|---|---|
+| `unit` | sizes; block parse on 100 000 random inputs and all ones, `decode_frame` on random / empty / short streams (under ASan + UBSan); resampler tones and chunking; FFT; no allocation in `Decoder::push` | pass |
+| `blocks_coef` | coefficients of frame 0 equal the Python's, byte for byte, five recordings | identical |
+| `blocks_rgb` | pictures of frames 0–2 within ±1 per channel of `thumb.rgb` | max diff 1, ≤ 0.003 % of pixels differ |
+| `frontend` | picture stream against the Python's, frames both find, carriers 64–80 (the adapter's notch) counted apart | see below |
+| `frontend_partial` | `r1-g12` cut inside frames at both ends: every frame equals one of the whole-file run | 29 frames, worst 99.997 % |
+| `e2e` | `--frames` equals `--from-bits` of the same run's `--bits` | identical, 119 frames |
+| `chunks` | `push` in chunks of 1, 4097, 65536 pairs | identical frames |
+| `noise` | `off-r1` (VTX off): no lock, no frame, exit 0 | pass |
+| `offset` | `r1-g12` with `--offset 1.0e6` (3 MHz wrong) | no lock, no frame |
+
+`frontend`, cells equal outside the notch (`--avg 8`); the bar is 99.9 % or the Python's agreement with itself
+where that is lower (`tests/python_self.py`: the same frames decoded from chunks shifted by 0.13 s):
+
+| recording | tool vs Python | Python vs itself | inside 64–80 | status line |
+|---|---|---|---|---|
+| r1-g12 | 99.982 % | 99.994 % | 90.7 % | carrier −1 942 601 Hz, clock −10.2 ppm, evm −21.2 dB (Python: −1 942 668, −10.2, −21.4) |
+| gratings-22 | 99.708 % | 99.558 % | 84.4 % | evm −21.2 dB (Python −20.2) |
+| edges-05 | 99.970 % | | 84.5 % | |
+| levels-10 | 99.974 % | | 83.2 % | |
+| colours | 98.19 % (70 clean reference frames) | 96.64 % | 67.9 % | evm −19.0 dB (Python −17.6) |
+
+On the weak recordings the Python's own decisions are the limit: the native decoder agrees with it better
+than it agrees with itself. 21 of `colours`' 91 reference frames are left out: the Python misread a symbol's
+pilot phase there (its 4-symbol cycle breaks), which shifts the rest of the frame by one cell. The native front
+end follows the cycle instead (a flywheel; per-symbol readings only vote).
+
+Averaging length against agreement (cells equal outside the notch); it is not what limits the weak recordings:
+
+| `--avg` (cycles) | 2 | 8 | 32 | 128 |
+|---|---|---|---|---|
+| gratings-22 | 99.678 % | 99.708 % | 99.711 % | 99.713 % |
+| colours (all matched frames) | 98.276 % | 98.742 % | 98.904 % | 98.945 % |
+
+## How the front end works
+
+- `Resampler`: mix the carrier to 0 Hz, 40 → 27 MS/s with a 27-phase polyphase FIR (48 taps per phase, Kaiser,
+  cutoff 13.3 MHz, 60 dB from 14.9 MHz).
+- Acquire: `ofdm.cp_start` over 200 symbols (prefix timing, fine carrier; metric ≥ 0.5), then the whole-carrier
+  offset from 64 symbols' power against the band and the empty centre (±6 carriers; refused unless the centre
+  is below a quarter of the band's power).
+- Track, per symbol: FFT with the window 8 samples inside the prefix; common phase and timing slope from the 24
+  continual pilots against their running reference; the slope drives a timing loop (PI: symbol period, so
+  clock offset), the phase steps a carrier loop (less the 2π × advance / 1024 the transmitter's centre being
+  one carrier up gives every symbol). Lock is lost after 8 symbols in a row with incoherent pilots.
+- Equalize the symbol at the centre of the channel window (`--avg` cycles): channel per comb carrier from the
+  scattered pilots squared, interpolated; 180° from the continual pilots' signs per half; scale from a running
+  mean of the data power; 16QAM decisions at ±0.67.
+- Frames: a run of 13 QPSK-like symbols starts a frame 3 symbols earlier; picture symbols (after the 17-symbol
+  preamble, not QPSK-like) give their cells from the highest carrier down, XORed with the pattern; a frame is
+  delivered at its 426th symbol, only if its preamble was seen while locked.

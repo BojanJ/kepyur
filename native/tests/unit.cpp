@@ -3,6 +3,8 @@
 #include <cmath>
 #include <complex>
 #include <cstdio>
+#include <cstdlib>
+#include <new>
 #include <random>
 #include <vector>
 
@@ -11,6 +13,16 @@
 #include "resample.h"
 #include "hdz.h"
 #include "tables.h"
+
+// Global Constraints: nothing is allocated in push. Count operator new while a Decoder runs.
+static long g_news = 0;
+void *operator new(size_t n) {
+  g_news++;
+  if (void *p = std::malloc(n ? n : 1)) return p;
+  throw std::bad_alloc();
+}
+void operator delete(void *p) noexcept { std::free(p); }
+void operator delete(void *p, size_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -130,15 +142,32 @@ void fft() {
   }
 }
 
+// 0.3 s of a recording through a Decoder, in odd chunks: frames come out, and push allocates nothing.
+void decoder_no_alloc(const char *rec) {
+  FILE *f = std::fopen(rec, "rb");
+  assert(f);
+  std::vector<int16_t> iq(2 * 12000000);
+  assert(std::fread(iq.data(), 4, 12000000, f) == 12000000);
+  std::fclose(f);
+  hdz::Decoder dec;
+  int frames = 0;
+  const hdz::Decoder::FrameFn on_frame = [&](const uint8_t *rgbx) { frames += rgbx[3] == 255; };
+  const long before = g_news;
+  for (size_t at = 0; at < 12000000; at += 30011) dec.push(&iq[2 * at], std::min<size_t>(30011, 12000000 - at), on_frame);
+  std::printf("decoder: %d frames, %ld allocations in push\n", frames, g_news - before);
+  assert(frames >= 10 && g_news == before);
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char **argv) {
   static_assert(hdz::STREAM == 334180);
   assert(hdz::W == 960 && hdz::H == 720 && hdz::ROWS * 8 == hdz::H && hdz::UNITS * 16 == hdz::W);
   blocks_garbage();
   decode_garbage();
   resampler();
   fft();
+  if (argc > 1) decoder_no_alloc(argv[1]);
   std::puts("unit ok");
   return 0;
 }
