@@ -101,10 +101,19 @@ Averaging length against agreement (cells equal outside the notch); it is not wh
 | ppm−20 | 119 | 99.985 % | clock −30.2 ppm |
 | ramp (`r1-g12` × 2, carrier 0 → +40 kHz) | 238 (need 198) | 99.996 % | carrier −1 902 621 Hz (+40.0 kHz), 1 dropped at the seam |
 
-## Long run on hardware (`spike/rec/cold30.cs16`, 2026-11-20)
+## Long runs on hardware (2026-11-20)
 
-40 s at R1, gain 12, VTX off at the start and switched on cold at 27.55 s (the planned power interruption in
-the middle was not caught: the VTX stayed on to the end). `hdz_replay spike/rec/cold30.cs16`: no lock and no
+`spike/rec/cut30.cs16`: 30 s at R1, gain 12, VTX on, switched off at 8.25 s and on again at 17.65 s (9.4 s off).
+`hdz_replay spike/rec/cut30.cs16`: **1232 frames, dropped 1, locked at the end**. Before the cut 492 of 495
+frame periods (about 3 to lock on at the start of the file); lock lost at the cut, the one frame it went through
+dropped; no lock and no frame over the 9.4 s of noise; after power-on 740 of 741 (29 in the first 0.5 s: back
+within a frame), the same as a fresh run from 17.65 s. Carrier −1 945 029 Hz just after power-on, −1 944 672 Hz at
+the end; clock −9.8 ppm; evm −20.7 dB.
+
+`spike/rec/cold30.cs16`
+
+: 40 s at R1, gain 12, VTX off at the start and switched on cold at 27.55 s (no interruption: the VTX
+stayed on to the end). `hdz_replay spike/rec/cold30.cs16`: no lock and no
 frame over the 27.5 s of noise; from power-on **747 frames in 12.45 s (all of them, 60 / s), dropped 0**, the
 first picture whole; lock within a frame of power-on. Carrier −1 945 380 Hz one second after power-on, drifting
 to −1 944 831 Hz seven seconds later as the VTX warms; clock −9.7 ppm; evm −20 to −21 dB; 2.1 × real time
