@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <new>
 #include <random>
+#include <type_traits>
 #include <vector>
 
 #include "blocks.h"
@@ -174,6 +175,10 @@ void decoder_no_alloc(const char *rec) {
 }
 
 }  // namespace
+
+// on_cells_ captures `this`: a copied or moved Decoder would call into the old one (use after free)
+static_assert(!std::is_copy_constructible_v<hdz::Decoder> && !std::is_move_constructible_v<hdz::Decoder> &&
+              !std::is_copy_assignable_v<hdz::Decoder> && !std::is_move_assignable_v<hdz::Decoder>);
 
 int main(int argc, char **argv) {
   static_assert(hdz::STREAM == 334180);

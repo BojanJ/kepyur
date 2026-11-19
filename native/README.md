@@ -42,7 +42,7 @@ hdz_replay --coef-from-bits CELLS_FILE FRAME OUT_PREFIX
 | `--start S`, `--seconds S` | part of the recording to decode |
 | `--avg N` | scattered-pilot cycles (4 symbols each) the channel estimate averages, centred (default 8) |
 | `--chunk PAIRS` | IQ pairs per `push` (default 65536) |
-| `--frames` | RGBX frames to stdout, the text to stderr |
+| `--frames` | RGBX frames to stdout, the text to stderr; while no frame comes (lock lost, VTX off) the last good one is repeated every 1/60 s of input, so a clip keeps real time |
 | `--bits OUT` | the front end alone: each frame's picture stream (334 180 bytes) to OUT |
 | `--from-bits` | the block decoder alone, on such a dump (or `spike/out/ref/NAME.cells`) |
 | `--coef-from-bits` | the block parse alone: DCT coefficients of one frame |
@@ -58,15 +58,16 @@ hdz_replay spike/rec/r1-g12.cs16 --frames | ffplay -f rawvideo -pixel_format rgb
 
 | test | what | now |
 |---|---|---|
-| `unit` | sizes; block parse on 100 000 random inputs and all ones, `decode_frame` on random / empty / short streams (under ASan + UBSan); resampler tones and chunking; FFT; no allocation in `Decoder::push` | pass |
+| `unit` | sizes; `Decoder` not copyable or movable (its callback points at itself); block parse on 100 000 random inputs and all ones, `decode_frame` on random / empty / short streams (under ASan + UBSan); resampler tones and chunking; FFT; no allocation in `Decoder::push` | pass |
 | `blocks_coef` | coefficients of frame 0 equal the Python's, byte for byte, five recordings | identical |
 | `blocks_rgb` | pictures of frames 0–2 within ±1 per channel of `thumb.rgb` | max diff 1, ≤ 0.003 % of pixels differ |
-| `frontend` | picture stream against the Python's, frames both find, carriers 64–80 (the adapter's notch) counted apart | see below |
+| `frontend` | picture stream against the Python's, frames both find, carriers 64–80 (the adapter's notch) counted apart; held to the numbers below (mean within 0.05 points, every frame within 0.5 points of the worst, every clean reference frame found, no more frames than the length allows) | see below |
 | `frontend_partial` | `r1-g12` cut inside frames at both ends: every frame equals one of the whole-file run | 29 frames, worst 99.997 % |
 | `e2e` | `--frames` equals `--from-bits` of the same run's `--bits` | identical, 119 frames |
 | `chunks` | `push` in chunks of 1, 4097, 65536 pairs | identical frames |
 | `noise` | `off-r1` (VTX off): no lock, no frame, exit 0 | pass |
 | `offset` | `r1-g12` with `--offset 1.0e6` (3 MHz wrong) | no lock, no frame |
+| `timeline` | `cut30` from 7 s for 13 s (VTX off 8.25–17.65 s): `--frames` gives 60 frames a second through the outage | 779 of 780 |
 | `stress` | made-up long recordings (`spike/make_stress.py` → `spike/out/stress/`): every frame equals one of the `r1-g12` run | see below |
 
 `frontend`, cells equal outside the notch (`--avg 8`); the bar is 99.9 % or the Python's agreement with itself

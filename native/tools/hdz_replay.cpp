@@ -104,12 +104,24 @@ int replay(const Args &a) {
     std::memset(padded.data() + n, 0, hdz::STREAM - n);
     if (std::fwrite(padded.data(), 1, padded.size(), bits) != padded.size()) die("cannot write ", a.bits);
   };
+  // --frames keeps 60 frames a second: while no frame comes (lock lost, VTX off) the last good one is repeated
+  // for every 1/60 s of input past the one after it, so a clip keeps real time (spec, Verification 3)
+  const size_t frame_bytes = size_t(hdz::W) * hdz::H * 4;
+  std::vector<uint8_t> last(a.frames ? frame_bytes : 0);
+  bool have_last = false;
+  uint64_t pairs = 0, last_at = 0, repeats = 0;
+  const auto out_frame = [&](const uint8_t *rgbx) {
+    if (std::fwrite(rgbx, 1, frame_bytes, stdout) != frame_bytes) die("cannot write frames");
+  };
   const auto on_frame = [&](const uint8_t *rgbx) {
-    if (a.frames && std::fwrite(rgbx, 1, size_t(hdz::W) * hdz::H * 4, stdout) != size_t(hdz::W) * hdz::H * 4) die("cannot write frames");
+    if (!a.frames) return;
+    out_frame(rgbx);
+    std::memcpy(last.data(), rgbx, frame_bytes);
+    have_last = true, last_at = pairs, repeats = 0;
   };
   const hdz::FrontEnd::FrameFn cells_fn = on_cells;
   const hdz::Decoder::FrameFn frame_fn = on_frame;
-  uint64_t left = uint64_t(std::min(a.seconds * 40e6, 1e18)), pairs = 0;
+  uint64_t left = uint64_t(std::min(a.seconds * 40e6, 1e18));
   double wall = 0;
   size_t got;
   while (left && (got = std::fread(buf.data(), 4, std::min<uint64_t>(left, a.chunk), in)) > 0) {
@@ -118,6 +130,8 @@ int replay(const Args &a) {
     else dec.push(buf.data(), got, frame_fn);
     wall += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     left -= got, pairs += got;
+    // frame periods since the last real frame, less one for the frame that would have come next
+    while (a.frames && have_last && (pairs - last_at) * 60 >= (repeats + 2) * uint64_t(40e6)) out_frame(last.data()), repeats++;
   }
   std::fclose(in);
   if (bits && std::fclose(bits) != 0) die("cannot write ", a.bits);

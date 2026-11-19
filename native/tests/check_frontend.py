@@ -7,11 +7,15 @@
     check_frontend.py --chunks HDZ_REPLAY   push in chunks of 1, 4097 and 65536 pairs: identical frames
     check_frontend.py --noise HDZ_REPLAY    VTX off (off-r1): no lock, no frame, exit 0
     check_frontend.py --offset HDZ_REPLAY   r1-g12 at a +3 MHz wrong offset: no lock, no frame
+    check_frontend.py --timeline HDZ_REPLAY cut30 (VTX off 8.25-17.65 s): --frames keeps 60 frames a second through
+                                            the outage by repeating the last good frame (spec, Verification 3)
 
 A reference frame whose own pilot-phase sequence breaks the 4-symbol cycle (ofdm.pilot_phase misread a symbol,
-which shifts all its later cells by one) is wrong by construction and left out. The bar is 99.9 % of cells
-outside the notch, or the Python's agreement with itself where that is lower (python_self.py: the weak
-recordings, where the reference's own decisions are the limit).
+which shifts all its later cells by one) is wrong by construction and left out. The spec's bar is 99.9 % of cells
+outside the notch, or the Python's agreement with itself where that is lower (python_self.py: on the weak
+recordings the reference's own decisions are the limit). To catch drift, each recording is also held to what the
+native decoder measured when this was written: the mean within 0.05 points, every frame within 0.5 points of the
+worst frame then, every clean reference frame found, and no more frames than the recording's length allows.
 """
 import os
 import subprocess
@@ -26,6 +30,9 @@ REF = os.path.join(SPIKE, "out", "ref")
 STREAM = 334180
 NOTCH = (64, 80)
 SELF = {"colours": 0.96642, "gratings-22": 0.99558}  # python_self.py, 2026-11-20 (r1-g12: 0.99994)
+MEASURED = {  # native decoder, 2026-11-20: (mean, worst frame), cells equal outside the notch
+    "r1-g12": (0.99982, 0.99968), "colours": (0.98179, 0.90577), "gratings-22": (0.99708, 0.98888),
+    "edges-05": (0.99970, 0.99953), "levels-10": (0.99973, 0.99968)}
 COMB = np.array([k for k in range(-444, 445) if k % 8 == 4])
 
 
@@ -81,12 +88,16 @@ def frontend(tool, names):
         clean = np.array([phase_breaks(c) == 0 for c in carrier])
         m = match(got, ref, notch, clean)
         out, inside = m.mean(0) if len(m) else (0.0, 0.0)
-        bar = min(0.999, SELF.get(name, 1.0))
-        good = out >= bar and len(got) >= len(ref) - 3 and len(m) >= clean.sum() - 3
+        worst = m[:, 0].min() if len(m) else 0.0
+        mean0, worst0 = MEASURED[name]
+        bar = max(min(0.999, SELF.get(name, 1.0)), mean0 - 0.0005)
+        most = int(os.path.getsize(os.path.join(SPIKE, "rec", name + ".cs16")) / 4 / 40e6 * 60) + 1
+        good = (out >= bar and worst >= worst0 - 0.005 and len(m) == clean.sum() and len(ref) - 3 <= len(got) <= most)
         ok &= good
-        print(f"{name}: {status} | tool {len(got)} frames, reference {len(ref)} ({(~clean).sum()} with phase breaks), "
-              f"matched {len(m)}; cells equal {out * 100:.3f} % outside carriers 64-80 (bar {bar * 100:.2f}), "
-              f"{inside * 100:.1f} % inside {'ok' if good else 'FAIL'}")
+        print(f"{name}: {status} | tool {len(got)} frames (at most {most}), reference {len(ref)} ({(~clean).sum()} with "
+              f"phase breaks), matched {len(m)}; cells equal {out * 100:.3f} % outside carriers 64-80 (bar {bar * 100:.2f}), "
+              f"worst frame {worst * 100:.2f} % (floor {(worst0 - 0.005) * 100:.2f}), {inside * 100:.1f} % inside "
+              f"{'ok' if good else 'FAIL'}")
     return ok
 
 
@@ -141,8 +152,18 @@ def no_lock(tool, rec, *extra):
     return good
 
 
+def timeline(tool):
+    rec = os.path.join(SPIKE, "rec", "cut30.cs16")
+    r = subprocess.run([tool, rec, "--start", "7", "--seconds", "13", "--frames"], capture_output=True, check=True)
+    n = len(r.stdout) // (960 * 720 * 4)
+    good = 13 * 60 - 6 <= n <= 13 * 60 + 1  # all but the few before the first lock
+    print(f"timeline: {r.stderr.decode().strip()} | {n} frames out for 13 s (want {13 * 60 - 6}..{13 * 60 + 1}) "
+          f"{'ok' if good else 'FAIL'}")
+    return good
+
+
 if __name__ == "__main__":
-    modes = {"--partial": partial, "--e2e": e2e, "--chunks": chunks, "--noise": lambda t: no_lock(t, "off-r1"),
+    modes = {"--timeline": timeline,"--partial": partial, "--e2e": e2e, "--chunks": chunks, "--noise": lambda t: no_lock(t, "off-r1"),
              "--offset": lambda t: no_lock(t, "r1-g12", "--offset", "1.0e6")}
     if sys.argv[1] in modes:
         sys.exit(0 if modes[sys.argv[1]](sys.argv[2]) else 1)

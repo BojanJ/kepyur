@@ -29,6 +29,8 @@ class Decoder {
   using Options = DecoderOptions;
   using FrameFn = std::function<void(const uint8_t *rgbx)>;  // W * H * 4 bytes, valid during the call
   explicit Decoder(Options o = {});
+  Decoder(const Decoder &) = delete;  // the front end's callback points at this object: hold it by pointer
+  Decoder &operator=(const Decoder &) = delete;
   void push(const int16_t *iq, size_t pairs, const FrameFn &on_frame);
   Status status() const { return fe_.status(); }
   Profile profile() const;  // seconds per stage so far
