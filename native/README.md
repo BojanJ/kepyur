@@ -110,9 +110,7 @@ dropped; no lock and no frame over the 9.4 s of noise; after power-on 740 of 741
 within a frame), the same as a fresh run from 17.65 s. Carrier −1 945 029 Hz just after power-on, −1 944 672 Hz at
 the end; clock −9.8 ppm; evm −20.7 dB.
 
-`spike/rec/cold30.cs16`
-
-: 40 s at R1, gain 12, VTX off at the start and switched on cold at 27.55 s (no interruption: the VTX
+`spike/rec/cold30.cs16`: 40 s at R1, gain 12, VTX off at the start and switched on cold at 27.55 s (no interruption: the VTX
 stayed on to the end). `hdz_replay spike/rec/cold30.cs16`: no lock and no
 frame over the 27.5 s of noise; from power-on **747 frames in 12.45 s (all of them, 60 / s), dropped 0**, the
 first picture whole; lock within a frame of power-on. Carrier −1 945 380 Hz one second after power-on, drifting
