@@ -7,6 +7,11 @@
 
 namespace hdz {
 
+// cr[i] + i ci[i] = exp(i (a + b i)) for i < n (n >= 32): two sin / cos, the rest by multiplying, each value from
+// the one 32 before it (8 chains of 4 side by side: plain loops that vectorise). Re-seed within a few thousand
+// values: float rounding grows by 6e-8 a step.
+void ramp(float *cr, float *ci, int n, double a, double b);
+
 class Resampler {
  public:
   // offset_hz: where the carrier sits in the input; the output has it at 0 Hz.
@@ -18,15 +23,12 @@ class Resampler {
   static constexpr int UP = 27, DOWN = 40, TAPS = 40;  // taps per polyphase branch
 
  private:
-  void resync();
-  void mix1(const int16_t *iq);
-  void mix8(const int16_t *iq);
-  static constexpr int BLOCK = 4096;         // inputs mixed at a time; the mixer re-syncs at multiples of it
+  static constexpr int BLOCK = 4096;         // inputs per oscillator table; it is rebuilt at multiples of it
   std::vector<float> h_;                     // UP x TAPS, branch-major, oldest input first
   std::vector<float> re_, im_;               // mixed input: TAPS - 1 of history, then up to BLOCK new
   int fill_ = TAPS - 1;                      // valid samples in re_ / im_
   int64_t t_ = int64_t(UP) * (TAPS - 1);     // next output: UP x (index of its newest input) + its phase
-  float rr_[8], ri_[8], sr_, si_;            // mixer: one rotator per input n mod 8, each stepping 8 samples
+  std::vector<float> osc_r_, osc_i_;         // mixer: exp(2 pi i cycles_per_sample n) for the inputs of this BLOCK
   double cycles_per_sample_;
   uint64_t n_ = 0;                           // input samples so far
 };

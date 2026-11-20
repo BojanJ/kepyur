@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <complex>
 
 namespace hdz {
 
@@ -13,12 +14,31 @@ double bessel_i0(double x) {
   return s;
 }
 
+// (xr, xi)[i] = iq[i] (I, Q pairs) * (cr, ci)[i]: a plain loop, it vectorises
+void mix(const int16_t *__restrict iq, const float *__restrict cr, const float *__restrict ci, float *__restrict xr, float *__restrict xi, int n) {
+  for (int i = 0; i < n; i++) {
+    const float a = iq[2 * i], b = iq[2 * i + 1];
+    xr[i] = a * cr[i] - b * ci[i], xi[i] = a * ci[i] + b * cr[i];
+  }
+}
+
 }  // namespace
+
+void ramp(float *__restrict cr, float *__restrict ci, int n, double a, double b) {
+  const std::complex<double> w = std::polar(1.0, b), w2 = w * w, w4 = w2 * w2, w8 = w4 * w4, w16 = w8 * w8;
+  std::complex<double> r = std::polar(1.0, a);
+  for (int l = 0; l < 8; l++, r *= w) cr[l] = float(r.real()), ci[l] = float(r.imag());
+  const auto extend = [&](int from, int to, int d, std::complex<double> s) {  // each value: the one d before, times s
+    const float sr = float(s.real()), si = float(s.imag());
+    for (int i = from; i < to; i++) cr[i] = cr[i - d] * sr - ci[i - d] * si, ci[i] = cr[i - d] * si + ci[i - d] * sr;
+  };
+  extend(8, 16, 8, w8), extend(16, 32, 16, w16), extend(32, n, 32, w16 * w16);
+}
 
 // Kaiser-windowed sinc at UP x 40 MS/s: passband to 11.7 MHz (the outermost carrier), cutoff 13.3 MHz, 55 dB
 // stopband from about 15 MHz, so nothing aliases onto the occupied band (27 - 11.7 = 15.3 MHz).
 Resampler::Resampler(double offset_hz)
-    : h_(size_t(UP) * TAPS), re_(TAPS - 1 + BLOCK), im_(TAPS - 1 + BLOCK), cycles_per_sample_(-offset_hz / 40e6) {
+    : h_(size_t(UP) * TAPS), re_(TAPS - 1 + BLOCK), im_(TAPS - 1 + BLOCK), osc_r_(BLOCK), osc_i_(BLOCK), cycles_per_sample_(-offset_hz / 40e6) {
   const int len = UP * TAPS;
   const double fs = 40e6 * UP, fc = 13.3e6 / fs, beta = 5.1, mid = (len - 1) / 2.0;
   std::vector<double> p(len);
@@ -32,48 +52,17 @@ Resampler::Resampler(double offset_hz)
   // reversed to line up with the delay line's oldest-first order; gain UP / 32768 (zero stuffing, int16 scale)
   for (int ph = 0; ph < UP; ph++)
     for (int k = 0; k < TAPS; k++) h_[size_t(ph) * TAPS + (TAPS - 1 - k)] = float(p[ph + UP * k] * UP / sum / 32768);
-  const std::complex<double> s8 = std::polar(1.0, 2 * M_PI * std::fmod(8 * cycles_per_sample_, 1.0));
-  sr_ = float(s8.real()), si_ = float(s8.imag());
-}
-
-void Resampler::resync() {  // exact phases at a multiple of BLOCK: the rotators do not drift
-  for (int k = 0; k < 8; k++) {
-    const std::complex<double> r = std::polar(1.0, 2 * M_PI * std::fmod(cycles_per_sample_ * double(n_ + k), 1.0));
-    rr_[k] = float(r.real()), ri_[k] = float(r.imag());
-  }
-}
-
-void Resampler::mix1(const int16_t *iq) {
-  const int l = int(n_ & 7);
-  const float a = iq[0], b = iq[1];
-  re_[fill_] = a * rr_[l] - b * ri_[l], im_[fill_] = a * ri_[l] + b * rr_[l];
-  const float r = rr_[l] * sr_ - ri_[l] * si_;
-  ri_[l] = rr_[l] * si_ + ri_[l] * sr_, rr_[l] = r;
-  fill_++;
-}
-
-void Resampler::mix8(const int16_t *iq) {
-  float *xr = &re_[fill_], *xi = &im_[fill_], a[8], b[8];
-  for (int k = 0; k < 8; k++) a[k] = iq[2 * k], b[k] = iq[2 * k + 1];
-  for (int k = 0; k < 8; k++) {
-    xr[k] = a[k] * rr_[k] - b[k] * ri_[k], xi[k] = a[k] * ri_[k] + b[k] * rr_[k];
-    const float r = rr_[k] * sr_ - ri_[k] * si_;
-    ri_[k] = rr_[k] * si_ + ri_[k] * sr_, rr_[k] = r;
-  }
-  fill_ += 8;
 }
 
 size_t Resampler::process(const int16_t *iq, size_t pairs, std::complex<float> *out) {
   size_t n_out = 0;
   while (pairs) {
     // mix up to the next multiple of BLOCK (absolute), so any chunking of the input gives the same numbers
-    const size_t m = std::min({pairs, size_t(BLOCK - n_ % BLOCK), size_t(TAPS - 1 + BLOCK - fill_)});
-    if (n_ % BLOCK == 0) resync();
-    size_t i = 0;
-    for (; i < m && (n_ & 7); i++, n_++) mix1(iq + 2 * i);
-    for (; i + 8 <= m; i += 8, n_ += 8) mix8(iq + 2 * i);  // n_ is a multiple of 8 here
-    for (; i < m; i++, n_++) mix1(iq + 2 * i);
-    iq += 2 * m, pairs -= m;
+    const size_t at = n_ % BLOCK, m = std::min({pairs, size_t(BLOCK - at), size_t(TAPS - 1 + BLOCK - fill_)});
+    if (at == 0)  // the oscillator for the next BLOCK inputs, from the exact phase: it does not drift
+      ramp(osc_r_.data(), osc_i_.data(), BLOCK, 2 * M_PI * std::fmod(cycles_per_sample_ * double(n_), 1.0), 2 * M_PI * cycles_per_sample_);
+    mix(iq, &osc_r_[at], &osc_i_[at], &re_[fill_], &im_[fill_], int(m));
+    fill_ += int(m), n_ += m, iq += 2 * m, pairs -= m;
     // every output whose newest input has arrived: TAPS inputs ending there, through its polyphase branch
     for (; t_ / UP < fill_; t_ += DOWN) {
       const int b = int(t_ / UP), ph = int(t_ % UP);

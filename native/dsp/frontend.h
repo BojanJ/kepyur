@@ -44,7 +44,7 @@ class FrontEnd {
   void run(const FrameFn &on_frame);
   bool acquire();
   void track(const FrameFn &on_frame);
-  void fft_symbol(double start, cf *z);  // the symbol whose cyclic prefix starts at `start` -> bins in ofdm.K order
+  double fft_symbol(double start);
   void equalize_out(const FrameFn &on_frame);
   bool equalize_symbol();  // true when it completed a frame
   void unlock();
@@ -82,10 +82,9 @@ class FrontEnd {
   std::vector<std::complex<double>> h2_sum_;
   std::vector<int> h2_cnt_;
   std::vector<cf> fft_buf_, eq_;
+  std::vector<float> fr_, fi_, tr_, ti_;  // one symbol, real and imaginary parts apart: before and after the FFT
+  std::vector<float> cr_, ci_;            // a ramp of rotations
   std::vector<double> pow_bins_;
-  std::vector<float> amp_;
-  std::vector<float> g_re_, g_im_;  // per carrier: what equalizing multiplies it by
-  std::vector<std::complex<float>> rot_;  // per comb carrier: exp(i a / 2), a the unwrapped angle of the channel squared
   double pow_avg_ = 0;           // mean data power after the channel, running
 
   // frames

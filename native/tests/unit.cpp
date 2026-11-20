@@ -127,6 +127,12 @@ void resampler() {
   }
 }
 
+void ramp() {  // against sin / cos, over the longest run the resampler asks for
+  std::vector<float> cr(4096), ci(4096);
+  hdz::ramp(cr.data(), ci.data(), 4096, 1.234, -0.311);
+  for (int i = 0; i < 4096; i++) assert(std::abs(cf(cr[i], ci[i]) - cf(std::polar(1.0, 1.234 - 0.311 * i))) < 2e-5f);
+}
+
 void fft() {
   std::vector<cf> x(1024, 0);
   x[0] = 1;
@@ -210,6 +216,7 @@ int main(int argc, char **argv) {
   blocks_garbage();
   decode_garbage();
   resampler();
+  ramp();
   fft();
   if (argc > 1) decoder_no_alloc(argv[1]);
   if (argc > 1) push_resampled(argv[1]);

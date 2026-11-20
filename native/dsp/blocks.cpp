@@ -54,10 +54,10 @@ struct Basis {
 
 const Basis B;
 
-void idct(const int32_t coef[64], float scale, float s[8][8]) {
+void idct(const int32_t coef[64], int sent, float scale, float s[8][8]) {  // sent: coefficients a block can carry
   float *o = &s[0][0];
   for (int n = 0; n < 64; n++) o[n] = 0;
-  for (int k = 0; k < 64; k++)
+  for (int k = 0; k < sent; k++)
     if (coef[k]) {
       const float a = float(coef[k]) * scale, *bk = B.b[k];
       for (int n = 0; n < 64; n++) o[n] += a * bk[n];
@@ -132,7 +132,7 @@ void decode_frame(const uint8_t *cells, size_t n_cells, uint8_t *rgbx, Profile *
   uint8_t pad[UNIT], luma[2][88], chroma[2][36];
   int32_t coef[64];
   float y[2][8][8], c[2][8][8];
-  float Y[8][W], Cb[8][W / 2], Cr[8][W / 2];  // one picture row of 8 lines
+  float Y[8][W], Cb[8][W], Cr[8][W];  // one picture row of 8 lines; the colour at the luma's width (each value twice)
   const auto now = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
   for (int r = 0; r < ROWS; r++) {
     const double t0 = prof ? now() : 0;
@@ -147,21 +147,21 @@ void decode_frame(const uint8_t *cells, size_t n_cells, uint8_t *rgbx, Profile *
       unit_bits(unit, luma, chroma);
       for (int j = 0; j < 2; j++) {
         luma_coefficients(luma[j], coef);
-        idct(coef, 128.0f / 24576, y[j]);
+        idct(coef, 32, 128.0f / 24576, y[j]);
         chroma_coefficients(chroma[j], coef);
-        idct(coef, 127.0f / 1920, c[j]);
+        idct(coef, 16, 127.0f / 1920, c[j]);
       }
       for (int i = 0; i < 8; i++)
         for (int x = 0; x < 8; x++) {
           Y[i][u * 16 + x] = y[0][i][x], Y[i][u * 16 + 8 + x] = y[1][i][x];
-          Cb[i][u * 8 + x] = c[0][i][x], Cr[i][u * 8 + x] = c[1][i][x];
+          Cb[i][u * 16 + 2 * x] = Cb[i][u * 16 + 2 * x + 1] = c[0][i][x], Cr[i][u * 16 + 2 * x] = Cr[i][u * 16 + 2 * x + 1] = c[1][i][x];
         }
     }
     const double t1 = prof ? now() : 0;
     for (int i = 0; i < 8; i++) {
       uint8_t *p = rgbx + (size_t(r) * 8 + i) * W * 4;
       for (int x = 0; x < W; x++) {
-        const float L = 128 + Y[i][x], cb = Cb[i][x >> 1], cr = Cr[i][x >> 1];
+        const float L = 128 + Y[i][x], cb = Cb[i][x], cr = Cr[i][x];  // three straight arrays: the loop vectorises
         const uint32_t px = uint32_t(clip(L + 1.402f * cr)) | uint32_t(clip(L - 0.344f * cb - 0.714f * cr)) << 8 |
                             uint32_t(clip(L + 1.772f * cb)) << 16 | 0xffu << 24;
         std::memcpy(p + 4 * x, &px, 4);  // R, G, B, 255 in memory order (little-endian)

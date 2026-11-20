@@ -29,7 +29,9 @@ struct Layout {
   uint8_t data[N], scale[N], all_data[N], band[N];
   float data_f[N], scale_f[N], all_data_f[N];  // the same as 0 / 1 multipliers (the per-symbol loops vectorise)
   int occupied[N], n_occupied = 0, hole[16], n_hole = 0, n_scale = 0, n_data = 0, n_all_data = 0;
-  uint8_t g[16];   // 16QAM point -> the four stream bits before the XOR (thumb.stream_bits)
+  uint8_t gx[4][N];    // per pilot phase: the XOR pattern as stream bits (thumb.stream_bits)
+  uint16_t cell[4][N]; // per pilot phase: the carriers with a data cell, from the highest down
+  int n_cell[4] = {};
   Layout() {
     for (int i = 0; i < 24; i++) pil[i] = bin(PILOTS[i]);
     int n = 0;
@@ -46,10 +48,12 @@ struct Layout {
       data_f[j] = data[j], scale_f[j] = scale[j], all_data_f[j] = all_data[j];
       if (k >= -8 && k <= 3 && k != 0) hole[n_hole++] = k;
     }
-    for (int q = 0; q < 16; q++) {
-      const int fi = q >> 2, fq = q & 3;
-      g[q] = uint8_t((fi >= 2) | (fq >= 2) << 1 | (fi == 0 || fi == 3) << 2 | (fq == 0 || fq == 3) << 3);
-    }
+    for (int ph = 0; ph < 4; ph++)
+      for (int j = N - 1; j >= 0; j--) {
+        const int fi = XOR_PATTERN[ph][j] >> 2, fq = XOR_PATTERN[ph][j] & 3;  // 16QAM point: level index of I and of Q
+        gx[ph][j] = uint8_t((fi >= 2) | (fq >= 2) << 1 | (fi == 0 || fi == 3) << 2 | (fq == 0 || fq == 3) << 3);
+        if (DATA_CELL[ph][j] && band[j]) cell[ph][n_cell[ph]++] = uint16_t(j);
+      }
   }
 };
 const Layout LAY;
@@ -58,29 +62,31 @@ double now() { return std::chrono::duration<double>(std::chrono::steady_clock::n
 
 double wrap(double a) { return a - 2 * M_PI * std::floor((a + M_PI) / (2 * M_PI)); }
 
-// Square root of a unit complex number with its angle in (-pi, pi] (the half angle, in (-pi/2, pi/2]), without trig.
-std::complex<float> half_angle(std::complex<float> z) {
-  return {std::sqrt(std::max(0.0f, (1 + z.real()) / 2)), std::copysign(std::sqrt(std::max(0.0f, (1 - z.real()) / 2)), z.imag())};
+// atan2 within 1e-6 rad, an angle wrapped to +-pi, and sin / cos (for angles within +-pi) within 1e-7: polynomials
+// without branches, so loops over them vectorise
+inline float atan2_fast(float y, float x) {
+  const float ax = std::abs(x), ay = std::abs(y), t = std::min(ax, ay) / (std::max(ax, ay) + 1e-30f), u = t * t;
+  float r = t * (0.999999328f + u * (-0.333263745f + u * (0.198798722f + u * (-0.134804056f + u * (0.0837415565f + u * (-0.0368986292f + u * 0.00782548295f))))));
+  r = ay > ax ? float(M_PI / 2) - r : r;
+  r = x < 0 ? float(M_PI) - r : r;
+  return std::copysign(r, y);
+}
+inline float wrap_fast(float a) { return a - float(2 * M_PI) * float(int(a * float(1 / (2 * M_PI)) + (a < 0 ? -0.5f : 0.5f))); }
+inline void sincos_fast(float a, float &sn, float &cs) {  // through the half angle, where short polynomials do
+  const float h = a / 2, u = h * h;
+  const float sh = h * (0.999999996f + u * (-0.16666658f + u * (0.00833305062f + u * (-0.000198090464f + u * 2.60516628e-06f))));
+  const float ch = 0.999999953f + u * (-0.499999051f + u * (0.0416635789f + u * (-0.00138536669f + u * 2.31531742e-05f)));
+  sn = 2 * sh * ch, cs = 1 - 2 * sh * sh;
 }
 
-// dst[i] = src[i] * exp(i (a + b i)) for i < n (in place allowed): 8 independent rotators stepping 8 at a time,
-// re-seeded every 256 (no drift; vectorises where one chained rotator cannot)
-void spin(const cf *src, cf *dst, int n, double a, double b) {
-  cf base[8];
-  for (int l = 0; l < 8; l++) base[l] = std::polar(1.0f, float(b * l));
-  const cf st = std::polar(1.0f, float(8 * b));
-  for (int i0 = 0; i0 < n; i0 += 256) {
-    const cf r0 = std::polar(1.0f, float(std::remainder(a + b * i0, 2 * M_PI)));
-    cf r[8];
-    for (int l = 0; l < 8; l++) r[l] = r0 * base[l];
-    const int m = std::min(256, n - i0);
-    int i = 0;
-    for (; i + 8 <= m; i += 8) {
-      for (int l = 0; l < 8; l++) dst[i0 + i + l] = src[i0 + i + l] * r[l];
-      for (int l = 0; l < 8; l++) r[l] *= st;
-    }
-    for (int l = 0; i < m; i++, l++) dst[i0 + i] = src[i0 + i] * r[l];
-  }
+// (yr, yi)[i] = x[i] (re, im pairs) * (cr, ci)[i]
+void turn(const float *__restrict x, const float *__restrict cr, const float *__restrict ci, float *__restrict yr, float *__restrict yi, int n) {
+  for (int i = 0; i < n; i++) yr[i] = x[2 * i] * cr[i] - x[2 * i + 1] * ci[i], yi[i] = x[2 * i] * ci[i] + x[2 * i + 1] * cr[i];
+}
+
+// y[i] (re, im pairs) = (xr, xi)[i] * (cr, ci)[i]
+void turn_to(const float *__restrict xr, const float *__restrict xi, const float *__restrict cr, const float *__restrict ci, float *__restrict y, int n) {
+  for (int i = 0; i < n; i++) y[2 * i] = xr[i] * cr[i] - xi[i] * ci[i], y[2 * i + 1] = xr[i] * ci[i] + xi[i] * cr[i];
 }
 
 }  // namespace
@@ -98,11 +104,13 @@ FrontEnd::FrontEnd(double offset_hz, int avg_cycles)
       h2_cnt_(112),
       fft_buf_(N),
       eq_(N),
+      fr_(N),
+      fi_(N),
+      tr_(N),
+      ti_(N),
+      cr_(N),
+      ci_(N),
       pow_bins_(N),
-      amp_(112),
-      rot_(112),
-      g_re_(N),
-      g_im_(N),
       cells_(STREAM) {}
 
 void FrontEnd::push(const int16_t *iq, size_t pairs, const FrameFn &on_frame) {
@@ -209,22 +217,25 @@ void FrontEnd::unlock() {
   acq_from_ = uint64_t(std::max(0.0, sym_t_));
 }
 
-void FrontEnd::fft_symbol(double start, cf *z) {
+// The symbol whose cyclic prefix starts at `start`, carrier removed, to (tr_, ti_): natural FFT order, before the
+// window's phase ramp, whose slope per carrier is returned.
+double FrontEnd::fft_symbol(double start) {
   const double w = start + CP - BACK;
   const uint64_t i = uint64_t(std::floor(w));
   const double frac = w - double(i);
   nco_phase_ = wrap(nco_phase_ + 2 * M_PI * cfo_ * (double(i) - nco_at_) / FS);
   nco_at_ = double(i);
-  const uint64_t at0 = i & (RING - 1), first = std::min<uint64_t>(N, RING - at0);  // the ring may wrap
-  std::copy(&ring_[at0], &ring_[at0] + first, fft_buf_.data());
-  std::copy(ring_.data(), ring_.data() + (N - first), fft_buf_.data() + first);
-  spin(fft_buf_.data(), fft_buf_.data(), N, -nco_phase_, -2 * M_PI * cfo_ / FS);
-  fft1024(fft_buf_.data());
-  // window `frac - BACK` samples off the prefix's end: undo its phase ramp; then fftshift (bin j = carrier j - 513,
-  // natural frequency j - 512)
-  const double ph = 2 * M_PI * (frac - BACK) / N;
-  spin(fft_buf_.data() + N / 2, z, N / 2, -ph * N / 2, ph);
-  spin(fft_buf_.data(), z + N / 2, N / 2, 0, ph);
+  const uint64_t at0 = i & (RING - 1);
+  const cf *x = &ring_[at0];
+  if (at0 + N > RING) {  // the ring wraps inside the symbol
+    std::copy(&ring_[at0], ring_.data() + RING, fft_buf_.data());
+    std::copy(ring_.data(), ring_.data() + (at0 + N - RING), fft_buf_.data() + (RING - at0));
+    x = fft_buf_.data();
+  }
+  ramp(cr_.data(), ci_.data(), N, -nco_phase_, -2 * M_PI * cfo_ / FS);
+  turn(reinterpret_cast<const float *>(x), cr_.data(), ci_.data(), fr_.data(), fi_.data(), N);
+  fft1024(fr_.data(), fi_.data(), tr_.data(), ti_.data());
+  return 2 * M_PI * (frac - BACK) / N;  // the window is `frac - BACK` samples off the prefix's end
 }
 
 void FrontEnd::track(const FrameFn &on_frame) {
@@ -237,37 +248,59 @@ void FrontEnd::track(const FrameFn &on_frame) {
       const int ph = win_ph_[sym_in_ % avg_];
       for (int n = ph; n < 112; n += 4) h2_sum_[n] -= std::complex<double>(e[LAY.comb[n]] * e[LAY.comb[n]]), h2_cnt_[n]--;
     }
-    fft_symbol(sym_t_, e);
+    // bin j (carrier j - 513) is the FFT's (j + 512) mod N times exp(i wph (j - 512)), the window's ramp
+    const double wph = fft_symbol(sym_t_);
 
-    // common phase and timing slope from the continual pilots, against their running reference
+    // common phase and timing slope from the continual pilots, against their running reference: the angle of
+    // each pilot over its reference with the window's ramp added, a first slope from the steps between
+    // neighbours, then a line through what is left (float and no libm: the loops vectorise)
+    float mg[24], phi[24];
     if (!have_ref_) {
-      for (int i = 0; i < 24; i++) pref_[i] = e[LAY.pil[i]];
+      for (int i = 0; i < 24; i++) {
+        const int j = LAY.pil[i], f = (j + N / 2) & (N - 1);
+        pref_[i] = cf(tr_[f], ti_[f]) * std::polar(1.0f, float(wph * (j - N / 2)));
+      }
       have_ref_ = true;
     }
-    std::complex<double> pz[24];
-    for (int i = 0; i < 24; i++) pz[i] = std::complex<double>(e[LAY.pil[i]] * std::conj(pref_[i])) / (std::norm(pref_[i]) + 1e-30);
-    double num = 0;
-    for (int i = 0; i < 23; i++) num += std::arg(pz[i + 1] * std::conj(pz[i]));
-    const double g0 = num / (PILOTS[23] - PILOTS[0]);
-    std::complex<double> sum = 0;
-    double mag = 0;
-    for (int i = 0; i < 24; i++) pz[i] *= std::polar(1.0, -g0 * PILOTS[i]), sum += pz[i], mag += std::abs(pz[i]);
-    const double c0 = std::arg(sum), coherence = std::abs(sum) / (mag + 1e-30);
-    double sk = 0, sa = 0, skk = 0, ska = 0;
     for (int i = 0; i < 24; i++) {
-      const double k = PILOTS[i], an = std::arg(pz[i] * std::polar(1.0, -c0));
+      const int j = LAY.pil[i], f = (j + N / 2) & (N - 1);
+      const float pr = pref_[i].real(), pi = pref_[i].imag();
+      const float zr = tr_[f] * pr + ti_[f] * pi, zi = ti_[f] * pr - tr_[f] * pi;
+      mg[i] = std::sqrt(zr * zr + zi * zi) / (pr * pr + pi * pi + 1e-30f);
+      phi[i] = atan2_fast(zi, zr) + float(wph) * float(j - N / 2);
+    }
+    float num = 0;
+    for (int i = 0; i < 23; i++) num += wrap_fast(phi[i + 1] - phi[i]);
+    const float g0 = num / float(PILOTS[23] - PILOTS[0]);
+    float sre = 0, sim = 0, mag = 0;
+    for (int i = 0; i < 24; i++) {
+      float sn, cs;
+      phi[i] = wrap_fast(phi[i] - g0 * float(PILOTS[i]));
+      sincos_fast(phi[i], sn, cs);
+      sre += mg[i] * cs, sim += mg[i] * sn, mag += mg[i];
+    }
+    const float c0 = atan2_fast(sim, sre), coherence = std::sqrt(sre * sre + sim * sim) / (mag + 1e-30f);
+    float sk = 0, sa = 0, skk = 0, ska = 0;
+    for (int i = 0; i < 24; i++) {
+      const float k = PILOTS[i], an = wrap_fast(phi[i] - c0);
       sk += k, sa += an, skk += k * k, ska += k * an;
     }
-    const double g1 = (24 * ska - sk * sa) / (24 * skk - sk * sk), c1 = (sa - g1 * sk) / 24;
-    const double c = c0 + c1, g = g0 + g1;
+    const float g1 = (24 * ska - sk * sa) / (24 * skk - sk * sk), c1 = (sa - g1 * sk) / 24;
+    const double c = double(c0) + c1, g = double(g0) + g1;
     bad_ = coherence < 0.5 ? bad_ + 1 : 0;
     if (bad_ >= 8) {
       unlock();
       return;
     }
-    spin(e, e, N, -(c + g * carrier(0)), -g);  // e * exp(-i (c + g K)); then only the band
-    std::fill(e, e + bin(-444), cf(0));
-    std::fill(e + bin(444) + 1, e + N, cf(0));
+    // the band (the rest of e stays 0), with the ramp and exp(-i (c + g K)) in one turn: exp(i (A + B j))
+    {
+      const int b0 = bin(-444), nb = bin(444) + 1 - b0, lo = N / 2 - b0;  // lo bins below the FFT's middle
+      const double B = wph - g, A = -wph * (N / 2) - c - g * carrier(0);
+      ramp(cr_.data(), ci_.data(), nb, A + B * b0, B);
+      float *o = reinterpret_cast<float *>(e + b0);
+      turn_to(&tr_[N - lo], &ti_[N - lo], cr_.data(), ci_.data(), o, lo);
+      turn_to(tr_.data(), ti_.data(), &cr_[lo], &ci_[lo], o + 2 * lo, nb - lo);
+    }
     for (int i = 0; i < 24; i++) pref_[i] += (e[LAY.pil[i]] - pref_[i]) * (1.0f / 64);
 
     // the transmitter's centre sits one carrier above ours (ofdm.K), so the pilots turn by 2 pi x (window advance)
@@ -285,10 +318,13 @@ void FrontEnd::track(const FrameFn &on_frame) {
     int meas = 0;
     float best = -1;
     for (int b = 0; b < 4; b++) {
-      float pw[28];
+      float pw[28], med = 0;  // the two middle values' sum, found by rank (counting vectorises, a sort does not)
       for (int n = 0; n < 28; n++) pw[n] = std::norm(e[LAY.comb[b + 4 * n]]);
-      std::sort(pw, pw + 28);
-      const float med = (pw[13] + pw[14]) / 2;
+      for (int i = 0; i < 28; i++) {
+        int rank = 0;
+        for (int j = 0; j < 28; j++) rank += pw[j] < pw[i];  // (equal powers: the median may be off; it is only a vote)
+        med += (rank == 13 || rank == 14) ? pw[i] : 0.0f;
+      }
       if (med > best) best = med, meas = b;
     }
     const int off = int((meas + sym_in_) % 4);  // phase = (offset - symbol) mod 4
@@ -321,89 +357,99 @@ bool FrontEnd::equalize_symbol() {
   const uint64_t s = sym_out_++;
   const cf *e1 = &win_[size_t(s % avg_) * N];
   const int ph = win_ph_[s % avg_];
-  // channel per comb carrier from the scattered pilots (z^2: their sign is unknown), interpolated over carriers
+  // channel per comb carrier from the scattered pilots (z^2: their sign is unknown), interpolated over carriers:
   // amplitude sqrt |h2| and rotation exp(i a / 2), a = arg h2 unwrapped over the carriers (np.unwrap), without
   // atan2: the rotation is a square root of h2 / |h2|, and unwrapping keeps neighbouring angles within pi, so
   // neighbouring rotations within pi / 2 of each other: of the two roots, the one nearer the last
+  // (everything per comb carrier is a plain float loop over all 112, so it vectorises)
+  float amp[113], ur[112], ui[112], h2r[112], h2i[112], cnt[112];
+  for (int n = 0; n < 112; n++) h2r[n] = float(h2_sum_[n].real()), h2i[n] = float(h2_sum_[n].imag()), cnt[n] = float(h2_cnt_[n]);
   for (int n = 0; n < 112; n++) {
-    const std::complex<double> h2 = h2_cnt_[n] ? h2_sum_[n] / double(h2_cnt_[n]) : std::complex<double>(1);
-    const double m = std::abs(h2);
-    amp_[n] = float(std::sqrt(m));
-    cf u = half_angle(m > 0 ? cf(h2 / m) : cf(1, 0));
-    if (n && (u * std::conj(rot_[n - 1])).real() < 0) u = -u;
-    rot_[n] = u;
+    const float hr = cnt[n] > 0 ? h2r[n] / cnt[n] : 1.0f, hi = cnt[n] > 0 ? h2i[n] / cnt[n] : 0.0f;
+    const float m = std::sqrt(hr * hr + hi * hi), c = m > 0 ? hr / m : 1.0f;
+    amp[n] = std::sqrt(m);
+    ur[n] = std::sqrt(std::max(0.0f, (1 + c) / 2)), ui[n] = std::copysign(std::sqrt(std::max(0.0f, (1 - c) / 2)), hi);  // the half angle
+  }
+  amp[112] = amp[111];
+  {
+    float pr = ur[0], pi = ui[0], sign = 1;  // a root on the far side of the last one (as that was found) flips this and the rest
+    for (int n = 1; n < 112; n++) {
+      const float d = ur[n] * pr + ui[n] * pi;
+      pr = ur[n], pi = ui[n];
+      sign = d < 0 ? -sign : sign;
+      ur[n] *= sign, ui[n] *= sign;
+    }
   }
   // linear in between comb carriers (np.interp), amplitude and angle: carrier i of a gap of 8 is multiplied by
-  // exp(-i rot) x step^i / amplitude, with the powers of the step built as a tree; plain float loops, so the 8 lanes
-  // and then the whole band vectorise
+  // exp(-i rot) x step^i / amplitude
   const int b0 = bin(-444), nb = bin(444) + 1 - b0;  // the band: 889 carriers, 8 per gap and the last alone
   // step = exp(-i (rot[n + 1] - rot[n]) / 8): the 8th root of the turn to the next comb carrier (within pi / 2, so
-  // three half angles), for all gaps at once (the square roots vectorise across gaps)
+  // three half angles)
   float sr[112], si[112];
-  for (int n = 0; n < 111; n++) {
-    const cf d = rot_[n + 1] * std::conj(rot_[n]);
-    sr[n] = d.real(), si[n] = d.imag();
-  }
+  for (int n = 0; n < 111; n++) sr[n] = ur[n + 1] * ur[n] + ui[n + 1] * ui[n], si[n] = ui[n + 1] * ur[n] - ur[n + 1] * ui[n];
   sr[111] = 1, si[111] = 0;
   for (int k = 0; k < 3; k++)
     for (int n = 0; n < 112; n++) {
       const float c = sr[n];
       sr[n] = std::sqrt(std::max(0.0f, (1 + c) / 2)), si[n] = std::copysign(std::sqrt(std::max(0.0f, (1 - c) / 2)), si[n]);
     }
+  // the gains of carriers 0-3 and 4-7 of every gap (the second four are the first times step^4), four at a time
+  // over the gaps, then laid out along the band
+  float lo_r[448], lo_i[448], hi_r[448], hi_i[448], g_re[896], g_im[896];
   for (int n = 0; n < 112; n++) {
-    const float da = n < 111 ? (amp_[n + 1] - amp_[n]) / 8 : 0;
-    const cf r = std::conj(rot_[n]), s1(sr[n], -si[n]);
-    const cf s2 = s1 * s1, s3 = s2 * s1, s4 = s2 * s2;
-    const cf p[8] = {r, r * s1, r * s2, r * s3, r * s4, r * (s4 * s1), r * (s4 * s2), r * (s4 * s3)};
-    float pr[8], pi[8];
-    for (int i = 0; i < 8; i++) pr[i] = p[i].real(), pi[i] = p[i].imag();
-    float *gr = &g_re_[b0 + 8 * n], *gi = &g_im_[b0 + 8 * n];
-    const int len = n < 111 ? 8 : 1;
-    for (int i = 0; i < len; i++) {
-      const float inv = 1.0f / (amp_[n] + da * float(i) + 1e-30f);
-      gr[i] = pr[i] * inv, gi[i] = pi[i] * inv;
+    const float da = (amp[n + 1] - amp[n]) / 8, s1r = sr[n], s1i = -si[n];
+    const float s2r = s1r * s1r - s1i * s1i, s2i = 2 * s1r * s1i, s4r = s2r * s2r - s2i * s2i, s4i = 2 * s2r * s2i;
+    float pr = ur[n], pi = -ui[n];
+    for (int i = 0; i < 4; i++) {
+      const float qr = pr * s4r - pi * s4i, qi = pr * s4i + pi * s4r;
+      const float inv = 1.0f / (amp[n] + da * float(i) + 1e-30f), inv4 = 1.0f / (amp[n] + da * float(i + 4) + 1e-30f);
+      lo_r[4 * n + i] = pr * inv, lo_i[4 * n + i] = pi * inv, hi_r[4 * n + i] = qr * inv4, hi_i[4 * n + i] = qi * inv4;
+      const float t = pr * s1r - pi * s1i;
+      pi = pr * s1i + pi * s1r, pr = t;
     }
   }
+  for (int n = 0; n < 112; n++) {
+    std::memcpy(&g_re[8 * n], &lo_r[4 * n], 4 * sizeof(float)), std::memcpy(&g_re[8 * n + 4], &hi_r[4 * n], 4 * sizeof(float));
+    std::memcpy(&g_im[8 * n], &lo_i[4 * n], 4 * sizeof(float)), std::memcpy(&g_im[8 * n + 4], &hi_i[4 * n], 4 * sizeof(float));
+  }
+  const float *z = reinterpret_cast<const float *>(eq_.data());
+  float pw = 0;
   {
-    const float *x = reinterpret_cast<const float *>(&e1[b0]), *gr = &g_re_[b0], *gi = &g_im_[b0];
+    const float *x = reinterpret_cast<const float *>(&e1[b0]), *sf = &LAY.scale_f[b0];
     float *o = reinterpret_cast<float *>(&eq_[b0]);
     for (int j = 0; j < nb; j++) {
-      const float a = x[2 * j], b = x[2 * j + 1];
-      o[2 * j] = a * gr[j] - b * gi[j], o[2 * j + 1] = a * gi[j] + b * gr[j];
+      const float a = x[2 * j], b = x[2 * j + 1], re = a * g_re[j] - b * g_im[j], im = a * g_im[j] + b * g_re[j];
+      o[2 * j] = re, o[2 * j + 1] = im;
+      pw += sf[j] * (re * re + im * im);
     }
   }
-  // the 180 degrees, by the continual pilots' signs, below and above the centre
+  pw /= LAY.n_scale;
+  pow_avg_ = s == 0 ? pw : pow_avg_ + (pw - pow_avg_) / 64;
+  // the scale, and the 180 degrees by the continual pilots' signs, below and above the centre: its sign per half
+  float sc[2];
   for (int half = 0; half < 2; half++) {
     int vote = 0;
     for (int i = half * 12; i < half * 12 + 12; i++) vote += PILOT_SIGNS[i] * (eq_[LAY.pil[i]].real() > 0 ? 1 : -1);
-    if (vote < 0)
-      for (int j = half ? 514 : 0; j < (half ? N : 513); j++) eq_[j] = -eq_[j];
+    sc[half] = float((vote < 0 ? -1 : 1) / std::sqrt(pow_avg_));
   }
-  float pw = 0;
-  for (int j = 0; j < N; j++) pw += LAY.scale_f[j] * std::norm(eq_[j]);
-  pw /= LAY.n_scale;
-  pow_avg_ = s == 0 ? pw : pow_avg_ + (pw - pow_avg_) / 64;
-  const float sc = float(1 / std::sqrt(pow_avg_));
-  // decisions (ofdm.decide), and per symbol: low-amplitude share over ofdm.DATA (frame_starts), inner-point share
-  // over the cells every phase carries (picture_symbols), error to the nearest point (the status's evm)
-  // (two loops without branches, the masks as 0 / 1 multipliers, so both vectorise; the error to the nearest level
-  // +-0.447 or +-0.894 is |x| minus the level of |x|, the same square as the signed form)
-  const float *z = reinterpret_cast<const float *>(eq_.data());
+  const int mid = bin(0), end = b0 + nb;  // the halves: [b0, mid) and [mid, end) (the centre carries nothing)
+  // per symbol: low-amplitude share over ofdm.DATA (frame_starts), inner-point share over the cells every phase
+  // carries (picture_symbols), error to the nearest point (the status's evm)
+  // (no branches, the masks as 0 / 1 multipliers, so it vectorises; the error to the nearest level +-0.447 or
+  // +-0.894 is |x| minus the level of |x|, the same square as the signed form)
   float lowf = 0, innerf = 0, err = 0;
-  for (int j = 0; j < N; j++) {
-    const float re = z[2 * j] * sc, im = z[2 * j + 1] * sc;
-    lowf += LAY.data_f[j] * float(re * re + im * im < 0.64f);
-    innerf += LAY.all_data_f[j] * float((re > -0.67f) & (re <= 0.67f) & (im > -0.67f) & (im <= 0.67f));  // level 1 or 2
-    const float ar = std::abs(re), ai = std::abs(im);
-    const float er = ar - (ar > 0.67f ? 0.894f : 0.447f), ei = ai - (ai > 0.67f ? 0.894f : 0.447f);
-    err += LAY.all_data_f[j] * (er * er + ei * ei);
+  for (int half = 0; half < 2; half++) {
+    const float k = sc[half];
+    for (int j = half ? mid : b0; j < (half ? end : mid); j++) {
+      const float re = z[2 * j] * k, im = z[2 * j + 1] * k;
+      lowf += LAY.data_f[j] * float(re * re + im * im < 0.64f);
+      innerf += LAY.all_data_f[j] * float((re > -0.67f) & (re <= 0.67f) & (im > -0.67f) & (im <= 0.67f));  // level 1 or 2
+      const float ar = std::abs(re), ai = std::abs(im);
+      const float er = ar - (ar > 0.67f ? 0.894f : 0.447f), ei = ai - (ai > 0.67f ? 0.894f : 0.447f);
+      err += LAY.all_data_f[j] * (er * er + ei * ei);
+    }
   }
   const int low = int(lowf + 0.5f), inner = int(innerf + 0.5f);
-  uint8_t q[N];
-  for (int j = 0; j < N; j++) {
-    const float re = z[2 * j] * sc, im = z[2 * j + 1] * sc;
-    q[j] = uint8_t(4 * ((re > -0.67f) + (re > 0) + (re > 0.67f)) + (im > -0.67f) + (im > 0) + (im > 0.67f));
-  }
   const int nd = LAY.n_data, na = LAY.n_all_data;
   const bool special = low < 0.1 * nd, picture = inner >= 0.1 * na;
   if (low > 0.1 * nd) {  // ofdm.py's constellation error: symbols with inner-ring points
@@ -422,9 +468,23 @@ bool FrontEnd::equalize_symbol() {
     n_cells_ = 0;
   }
   if (!in_frame_ || s < frame_start_ + 17) return false;
-  if (picture)
-    for (int j = N - 1; j >= 0 && n_cells_ < STREAM; j--)
-      if (DATA_CELL[ph][j]) cells_[n_cells_++] = LAY.g[q[j]] ^ LAY.g[XOR_PATTERN[ph][j]];
+  if (picture) {
+    // decisions (ofdm.decide) as the four stream bits of thumb.stream_bits, XORed with the pattern, for every
+    // carrier (no branches: vectorises); then this phase's data cells of them, from the highest carrier down
+    uint8_t c[N];
+    const uint8_t *gx = LAY.gx[ph];
+    for (int half = 0; half < 2; half++) {
+      const float k = sc[half];
+      for (int j = half ? mid : b0; j < (half ? end : mid); j++) {
+        const float re = z[2 * j] * k, im = z[2 * j + 1] * k;
+        c[j] = uint8_t((re > 0) | (im > 0) << 1 | ((re <= -0.67f) | (re > 0.67f)) << 2 | ((im <= -0.67f) | (im > 0.67f)) << 3) ^ gx[j];
+      }
+    }
+    const uint16_t *at = LAY.cell[ph];
+    const size_t n = std::min<size_t>(LAY.n_cell[ph], STREAM - n_cells_);
+    for (size_t i = 0; i < n; i++) cells_[n_cells_ + i] = c[at[i]];
+    n_cells_ += n;
+  }
   if (s != frame_start_ + FRAME - 1) return false;
   in_frame_ = false;
   frames_++;
