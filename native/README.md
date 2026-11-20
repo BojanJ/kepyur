@@ -209,6 +209,14 @@ thread, 2.5 × on an X4), the rest of the front end (its own thread, pinned to t
 decode + colour (2.7 × on an X4). The front end on an X4 would not keep up; speed work on it (NEON) is the next
 step if the phone does not give that thread the X925.
 
+### 15 minutes on the phone (2026-11-20, R1, phone warm at the start)
+
+Thermal status 1 → 3, cpu7 1.8 GHz within a minute, 1.5 GHz from about 5 minutes. For the first 5 minutes Android
+moved the front-end thread off cpu7 about 3 times a second (880 re-pins); fps 21–55, the front-end queue dropped
+~34 000 blocks. Then the moves stopped: 10 minutes of steady 59–60 fps at 1.5 GHz, front end ~82 % busy, nothing
+dropped. Stream restarts about 2 a minute throughout. What limits the phone is where the front end runs more than
+its speed.
+
 ## How the front end works
 
 - `Resampler`: mix the carrier to 0 Hz, 40 → 27 MS/s with a 27-phase polyphase FIR (48 taps per phase, Kaiser,
