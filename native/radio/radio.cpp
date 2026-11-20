@@ -305,11 +305,11 @@ void Radio::dsp_loop() {
       _load_t0_ms = t;
       if (++_status_ticks % 5 == 0 && _mode == Mode::Watch)
         KP_LOGI("status: watch %.1f MHz, cpu resample %.0f%% front end %.0f%% decode %.0f%%, dropped usb %llu "
-                "front end %llu decode %llu, restarts %llu, %s carrier %.0f Hz clock %.1f ppm evm %.1f dB, "
+                "front end %llu decode %llu, restarts %llu, re-pins %llu, %s carrier %.0f Hz clock %.1f ppm evm %.1f dB, "
                 "frames %llu dropped %llu, fps %.0f",
                 _watch_hz / 1e6, _load * 100, _fload * 100, _dload * 100, (unsigned long long)_dropped.load(),
                 (unsigned long long)_fdropped.load(), (unsigned long long)_ddropped.load(),
-                (unsigned long long)(_rx ? _rx->status().restarts : 0),
+                (unsigned long long)(_rx ? _rx->status().restarts : 0), (unsigned long long)_repins.load(),
                 _vstat.locked ? "locked" : "searching", _vstat.carrier_hz, _vstat.clock_ppm, _vstat.evm_db,
                 (unsigned long long)_vstat.frames, (unsigned long long)_vstat.dropped, _fps);
     }
@@ -371,7 +371,7 @@ void Radio::frontend_loop() {
   std::unique_ptr<hdz::FrontEnd> fe;
   uint64_t watch = 0;
   double busy = 0;
-  int64_t t0 = now_ms();
+  int64_t t0 = now_ms(), t_pin = t0;
   while (!_stop) {
     FBlock blk;
     bool have = false;
@@ -401,8 +401,11 @@ void Radio::frontend_loop() {
       if (_fpool.size() < kFrontEndQueue) _fpool.push_back(std::move(blk.y));
     }
     const int64_t t = now_ms();
+    if (t - t_pin >= 100) {  // Android resets the affinity as often as every second (vivo X200 Pro): check often
+      t_pin = t;
+      if (keep_on_core(core) && _repins++ == 0) KP_LOGW("radio: front end thread moved off cpu%d by Android: re-pinned (counted in status)", core);
+    }
     if (t - t0 >= 1000) {
-      if (keep_on_core(core)) KP_LOGW("radio: front end thread was moved off cpu%d (Android cpuset change): re-pinned", core);
       std::lock_guard<std::mutex> l(_m);
       if (fe) _vstat = fe->status();
       _fload = busy / ((t - t0) / 1000.0);
@@ -588,7 +591,7 @@ std::string Radio::status_json() {
     << ",\"rx_error\":" << jstr(rs.error) << ",\"last_fault\":" << jstr(rs.last_fault)
     << ",\"mode\":\"" << modes[static_cast<int>(_mode)] << "\",\"freq_hz\":" << _req_hz
     << ",\"watch_hz\":" << _watch_hz << ",\"fs\":" << rs.fs << ",\"banks\":" << _banks.load()
-    << ",\"dropped\":" << _dropped.load() << ",\"fe_dropped\":" << _fdropped.load()
+    << ",\"dropped\":" << _dropped.load() << ",\"fe_dropped\":" << _fdropped.load() << ",\"repins\":" << _repins.load()
     << ",\"decode_dropped\":" << _ddropped.load()
     << ",\"restarts\":" << rs.restarts << ",\"usb_unstable\":" << (_faults.unstable(t) ? "true" : "false")
     << ",\"dsp_load\":" << _load << ",\"fe_load\":" << _fload << ",\"decode_load\":" << _dload;

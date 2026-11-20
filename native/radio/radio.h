@@ -120,7 +120,7 @@ private:
   std::condition_variable _fqcv;
   std::deque<FBlock> _fq;
   std::vector<std::vector<std::complex<float>>> _fpool;
-  std::atomic<uint64_t> _fdropped{0};
+  std::atomic<uint64_t> _fdropped{0}, _repins{0};  // _repins: times Android moved the front end off its core
   double _fload = 0;  // under _m
 
   // decode thread: picture streams from the front end, one per frame
