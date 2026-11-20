@@ -198,7 +198,9 @@ After the equalizer work (speed round 11; phone cool, SoC 47 °C):
 | cpu7 (X925) | 0.383 s | 0.566 | **0.349** | 0.337 | 0.167 | 1.1 × | 1.54 × | **2.19 ×** |
 | cpu4 (X4) | 0.662 | 1.050 | 0.607 | 0.358 | 0.322 | 0.7 × | 0.86 × | 1.21 × |
 
-Equalize on the X925 1.9 × faster (0.670 → 0.349 s; the ARM build has 81 vector float ops and 44 vector compares in
+**Target not met:** the equalizer step aimed at 2 × on the X925 (≤ 0.335 s) and reached 1.9 × (0.349 s); the per-gap
+writes (about 0.064 s of 0.255 s on the PC, one gap at a time) are the part left, to vectorise across all 112 gaps
+as the step roots already are. Equalize on the X925 1.9 × faster (0.670 → 0.349 s; the ARM build has 81 vector float ops and 44 vector compares in
 it, from 19 and none). Throttled to 1.5 GHz (seen after 11 minutes of decoding) the front end needs about 2.4 × at
 full clock; sync + FFT (0.566 s) is now its largest part.
 
