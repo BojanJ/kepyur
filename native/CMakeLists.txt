@@ -98,3 +98,10 @@ if(NOT ANDROID)
   get_property(_hdz_tests DIRECTORY PROPERTY TESTS)
   set_tests_properties(${_hdz_tests} PROPERTIES LABELS hdz)
 endif()
+
+# ---- Android JNI: the app's native library ----
+if(ANDROID AND HDZ_RADIO)
+  add_library(kepyurhd SHARED jni/hdz_jni.cpp)
+  target_link_libraries(kepyurhd PRIVATE hdz_radio android log)
+  target_compile_options(kepyurhd PRIVATE -O2 -Wall)
+endif()
