@@ -8,14 +8,15 @@ tool `hdz_replay` that runs it over `.cs16` recordings. A port of the Python spi
 samples ─▶ front end (dsp/frontend) ─▶ picture stream, 1 byte per cell ─▶ block decoder (dsp/blocks) ─▶ RGBX
 ```
 
-`dsp/` has no hardware and no file access (droppable into kepyur's `native/` tree); `tools/` holds the
-desktop program; `tests/` the checks.
+`dsp/` has no hardware and no file access (droppable into kepyur's `native/` tree); `radio/` is kepyur's radio
+(adapter + threads) around it, `jni/` the Android app's native side (app: `android/`, design
+`docs/superpowers/specs/2026-11-20-android-app-design.md`); `tools/` holds the desktop programs; `tests/` the checks.
 
 ## Build and test
 
 ```
 nix-shell --run 'cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release && cmake --build native/build -j'
-nix-shell --run 'ctest --test-dir native/build --output-on-failure'
+nix-shell --run 'ctest --test-dir native/build -L hdz --output-on-failure'
 ```
 
 The checks read reference files from `spike/out/ref/`, written by the Python:
@@ -27,6 +28,9 @@ nix-shell --run 'cd spike && python3 export_ref.py r1-g12 colours gratings-22 ed
 `spike/gen_tables.py` writes `dsp/tables.cpp` (checked in) from the Python's tables and `spike/xor_pattern.npy`.
 
 `ffmpeg` / `ffplay` from the user profile need `LD_LIBRARY_PATH` unset on this PC.
+
+`-L hdz`: wifi-sdr and devourer (submodules under `third_party/`, at kepyur's commits) register tests of their own
+that are not built here.
 
 ## hdz_replay
 
@@ -75,6 +79,8 @@ the script prints the recorder's last line; `stale` > 0 there means samples were
 | `timeline` | `cut30` from 7 s for 13 s (VTX off 8.25–17.65 s): `--frames` gives 60 frames a second through the outage | 779 of 780 |
 | `pipe` | `r1-g12` read from a pipe, as `live.sh` feeds it: the same frames as from the file | same |
 | `stress` | made-up long recordings (`spike/make_stress.py` → `spike/out/stress/`): every frame equals one of the `r1-g12` run | see below |
+| `radio_unit` | the radio's rules (`radio/rules.cpp`): scan list merge, what is watched after a scan (a scan that finds nothing keeps the channel being watched), stream restarts → `usb_unstable`, EVM → bars | pass |
+| `sim` | `hdz_sim` (the radio against a recording played as a tunable adapter, real time): `r1-g12` scan lists R1 only and watches it, locked, ≥ 50 fps, nothing dropped; `off-r1` scan lists nothing and idles; a watch gives whole 960 × 720 frames | R1, 56–58 fps |
 
 `frontend`, cells equal outside the notch (`--avg 8`); the bar is 99.9 % or the Python's agreement with itself
 where that is lower (`tests/python_self.py`: the same frames decoded from chunks shifted by 0.13 s):
@@ -153,6 +159,24 @@ tried, in the order they look worth it: hand-written SIMD with NEON and SSE path
 products and the FFT butterflies; fusing the per-symbol passes over the 1024 bins (rotate, equalize, decide)
 into one; parsing the block stream straight from the cells instead of through 88-byte bit arrays; and, outside
 this measure, splitting the stages over two threads (the caller owns threads).
+
+## Radio: hdz_live and hdz_sim
+
+```
+hdz_live [--scan | --watch MHZ] [--frames] [--gain DB] [--record SECONDS PREFIX] [-v]
+HDZ_SIM_FILE=spike/rec/r1-g12.cs16 [HDZ_SIM_CENTRE=5660e6] hdz_sim ...     # the same, against a recording
+hdz_live --scan --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 960x720 -framerate 60 -fflags nobuffer -i -
+```
+
+The app's radio on the desktop (the adapter on this PC): scan R1–R8 (tune each carrier, 30 ms of samples, a fresh
+front end: listed if it locks), then watch. Status JSON on stderr once a second. Always 40 MS/s, fixed gain 12 dB.
+Watching runs on three threads: the DSP thread unpacks banks (int16 = LA × 16, as `.cs16`) and resamples, the
+front-end thread (pinned to the core with the highest max frequency) makes each frame's picture stream, the decode
+thread turns it into RGBX. Each queue drops its oldest entry when full (`fe_dropped`, `decode_dropped`), never waits.
+
+`spike/rec/radio-r1.cs16` (2026-11-20, VTX on R1 at about 3 m, recorded by `hdz_live --watch 5658 --record 2`, i.e.
+through kepyur's wifi-sdr branch, not `wsdr_probe`): `hdz_replay --offset -2e6` gives 119 frames, dropped 0, evm
+−20.4 dB (`r1-g12`: 119, −21.2 dB). Live, `hdz_live --scan`: R1 found (the only one), then 3179 frames in 53 s at 60 fps, nothing dropped, evm −21.0 to −21.5 dB.
 
 ## Phone bench (vivo X200 Pro, 2026-11-20)
 
