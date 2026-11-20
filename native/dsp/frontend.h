@@ -83,7 +83,9 @@ class FrontEnd {
   std::vector<int> h2_cnt_;
   std::vector<cf> fft_buf_, eq_;
   std::vector<double> pow_bins_;
-  std::vector<float> amp_, rot_;
+  std::vector<float> amp_;
+  std::vector<float> g_re_, g_im_;  // per carrier: what equalizing multiplies it by
+  std::vector<std::complex<float>> rot_;  // per comb carrier: exp(i a / 2), a the unwrapped angle of the channel squared
   double pow_avg_ = 0;           // mean data power after the channel, running
 
   // frames

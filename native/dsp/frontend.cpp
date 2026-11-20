@@ -56,6 +56,11 @@ double now() { return std::chrono::duration<double>(std::chrono::steady_clock::n
 
 double wrap(double a) { return a - 2 * M_PI * std::floor((a + M_PI) / (2 * M_PI)); }
 
+// Square root of a unit complex number with its angle in (-pi, pi] (the half angle, in (-pi/2, pi/2]), without trig.
+std::complex<float> half_angle(std::complex<float> z) {
+  return {std::sqrt(std::max(0.0f, (1 + z.real()) / 2)), std::copysign(std::sqrt(std::max(0.0f, (1 - z.real()) / 2)), z.imag())};
+}
+
 // dst[i] = src[i] * exp(i (a + b i)) for i < n (in place allowed): 8 independent rotators stepping 8 at a time,
 // re-seeded every 256 (no drift; vectorises where one chained rotator cannot)
 void spin(const cf *src, cf *dst, int n, double a, double b) {
@@ -94,6 +99,8 @@ FrontEnd::FrontEnd(double offset_hz, int avg_cycles)
       pow_bins_(N),
       amp_(112),
       rot_(112),
+      g_re_(N),
+      g_im_(N),
       cells_(STREAM) {}
 
 void FrontEnd::push(const int16_t *iq, size_t pairs, const FrameFn &on_frame) {
@@ -313,22 +320,55 @@ bool FrontEnd::equalize_symbol() {
   const cf *e1 = &win_[size_t(s % avg_) * N];
   const int ph = win_ph_[s % avg_];
   // channel per comb carrier from the scattered pilots (z^2: their sign is unknown), interpolated over carriers
-  double prev = 0;
+  // amplitude sqrt |h2| and rotation exp(i a / 2), a = arg h2 unwrapped over the carriers (np.unwrap), without
+  // atan2: the rotation is a square root of h2 / |h2|, and unwrapping keeps neighbouring angles within pi, so
+  // neighbouring rotations within pi / 2 of each other: of the two roots, the one nearer the last
   for (int n = 0; n < 112; n++) {
     const std::complex<double> h2 = h2_cnt_[n] ? h2_sum_[n] / double(h2_cnt_[n]) : std::complex<double>(1);
-    amp_[n] = float(std::sqrt(std::abs(h2)));
-    double a = std::arg(h2);
-    if (n) a = prev + wrap(a - prev);  // np.unwrap
-    prev = a;
-    rot_[n] = float(a / 2);
+    const double m = std::abs(h2);
+    amp_[n] = float(std::sqrt(m));
+    cf u = half_angle(m > 0 ? cf(h2 / m) : cf(1, 0));
+    if (n && (u * std::conj(rot_[n - 1])).real() < 0) u = -u;
+    rot_[n] = u;
   }
-  // linear in between comb carriers (np.interp), amplitude and angle: one rotator per gap of 8 carriers
+  // linear in between comb carriers (np.interp), amplitude and angle: carrier i of a gap of 8 is multiplied by
+  // exp(-i rot) x step^i / amplitude, with the powers of the step built as a tree; plain float loops, so the 8 lanes
+  // and then the whole band vectorise
+  const int b0 = bin(-444), nb = bin(444) + 1 - b0;  // the band: 889 carriers, 8 per gap and the last alone
+  // step = exp(-i (rot[n + 1] - rot[n]) / 8): the 8th root of the turn to the next comb carrier (within pi / 2, so
+  // three half angles), for all gaps at once (the square roots vectorise across gaps)
+  float sr[112], si[112];
+  for (int n = 0; n < 111; n++) {
+    const cf d = rot_[n + 1] * std::conj(rot_[n]);
+    sr[n] = d.real(), si[n] = d.imag();
+  }
+  sr[111] = 1, si[111] = 0;
+  for (int k = 0; k < 3; k++)
+    for (int n = 0; n < 112; n++) {
+      const float c = sr[n];
+      sr[n] = std::sqrt(std::max(0.0f, (1 + c) / 2)), si[n] = std::copysign(std::sqrt(std::max(0.0f, (1 - c) / 2)), si[n]);
+    }
   for (int n = 0; n < 112; n++) {
-    const int j0 = bin(-444 + 8 * n), len = n < 111 ? 8 : 1;
-    const float da = n < 111 ? (amp_[n + 1] - amp_[n]) / 8 : 0, dr = n < 111 ? (rot_[n + 1] - rot_[n]) / 8 : 0;
-    cf r = std::polar(1.0f, -rot_[n]);
-    const cf step = std::polar(1.0f, -dr);
-    for (int i = 0; i < len; i++, r *= step) eq_[j0 + i] = e1[j0 + i] * r * (1.0f / (amp_[n] + da * float(i) + 1e-30f));
+    const float da = n < 111 ? (amp_[n + 1] - amp_[n]) / 8 : 0;
+    const cf r = std::conj(rot_[n]), s1(sr[n], -si[n]);
+    const cf s2 = s1 * s1, s3 = s2 * s1, s4 = s2 * s2;
+    const cf p[8] = {r, r * s1, r * s2, r * s3, r * s4, r * (s4 * s1), r * (s4 * s2), r * (s4 * s3)};
+    float pr[8], pi[8];
+    for (int i = 0; i < 8; i++) pr[i] = p[i].real(), pi[i] = p[i].imag();
+    float *gr = &g_re_[b0 + 8 * n], *gi = &g_im_[b0 + 8 * n];
+    const int len = n < 111 ? 8 : 1;
+    for (int i = 0; i < len; i++) {
+      const float inv = 1.0f / (amp_[n] + da * float(i) + 1e-30f);
+      gr[i] = pr[i] * inv, gi[i] = pi[i] * inv;
+    }
+  }
+  {
+    const float *x = reinterpret_cast<const float *>(&e1[b0]), *gr = &g_re_[b0], *gi = &g_im_[b0];
+    float *o = reinterpret_cast<float *>(&eq_[b0]);
+    for (int j = 0; j < nb; j++) {
+      const float a = x[2 * j], b = x[2 * j + 1];
+      o[2 * j] = a * gr[j] - b * gi[j], o[2 * j + 1] = a * gi[j] + b * gr[j];
+    }
   }
   // the 180 degrees, by the continual pilots' signs, below and above the centre
   for (int half = 0; half < 2; half++) {
