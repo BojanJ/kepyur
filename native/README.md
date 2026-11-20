@@ -150,6 +150,7 @@ over the whole file (noise is cheaper than signal). Still to capture: a power in
 | 8 | bit fields cut from packed words: no gain, reverted | 1.2 × | | | | 0.38 | |
 | 9 | rotator lanes as split re / im arrays: slower (0.55 s), reverted | 1.2 × | | 0.55 | | | |
 | 10 | resampler 40 taps per phase (Kaiser 55 dB; 81 dB at 15 MHz) instead of 48 | **1.3 ×** | 0.32 | 0.45 | 0.33 | 0.38 | 0.09 |
+| 11 | equalizer: no trig (rotations as half-angle square roots instead of `atan2` / sin / cos), the band in one flat loop, the 16QAM decisions branch-free; same numbers up to rounding (golden cells 100.0000 %) | 1.3 × | | | **0.255** | | |
 
 Stopped after rounds 8–10 gained under 5 % each (the plan's rule), at **1.3 × real time** on one core of this
 PC with plain SSE2 code (no `-march`), against the 4 × target. Tried and not kept: a sparse IDCT that cuts the
@@ -189,6 +190,17 @@ pinned (`taskset`) to the fastest core and to one of the next fastest. Dimensity
 |---|---|---|---|---|---|---|---|---|
 | cpu7 (X925) | 0.420 s | 0.643 | 0.670 | 0.380 | 0.190 | 0.9 × | 1.15 × | **1.52 ×** |
 | cpu4 (X4) | 0.788 | 1.172 | 0.868 | 0.389 | 0.348 | 0.6 × | 0.71 × | 0.98 × |
+
+After the equalizer work (speed round 11; phone cool, SoC 47 °C):
+
+| core | resample | sync + FFT | equalize + demap | block decode | colour | whole | front end | front end without the resampler |
+|---|---|---|---|---|---|---|---|---|
+| cpu7 (X925) | 0.383 s | 0.566 | **0.349** | 0.337 | 0.167 | 1.1 × | 1.54 × | **2.19 ×** |
+| cpu4 (X4) | 0.662 | 1.050 | 0.607 | 0.358 | 0.322 | 0.7 × | 0.86 × | 1.21 × |
+
+Equalize on the X925 1.9 × faster (0.670 → 0.349 s; the ARM build has 81 vector float ops and 44 vector compares in
+it, from 19 and none). Throttled to 1.5 GHz (seen after 11 minutes of decoding) the front end needs about 2.4 × at
+full clock; sync + FFT (0.566 s) is now its largest part.
 
 No core runs the whole decoder in real time, so the app's radio splits it over three threads: the resampler (DSP
 thread, 2.5 × on an X4), the rest of the front end (its own thread, pinned to the fastest core: 1.52 ×) and block
