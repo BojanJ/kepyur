@@ -12,6 +12,7 @@
 #include "receiver.h"
 #include "stream88xx.h"
 
+#include <sched.h>
 #include <sys/resource.h>
 #include <unistd.h>
 
@@ -34,6 +35,31 @@ void boost_thread(const char *what) {
   const int tid = static_cast<int>(gettid());
   const int rc = setpriority(PRIO_PROCESS, tid, -10);
   KP_LOGI("radio: %s thread %d nice -10: %s", what, tid, rc == 0 ? "ok" : "refused");
+}
+
+// Pin this thread to the core with the highest max frequency (the phone's X925): the front end needs it. Best
+// effort: logs what the OS allowed.
+void pin_to_fastest_core(const char *what) {
+  int best = -1;
+  long best_f = -1;
+  for (int c = 0; c < CPU_SETSIZE; c++) {
+    char path[96];
+    std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", c);
+    FILE *f = std::fopen(path, "r");
+    if (!f) continue;
+    long khz = 0;
+    if (std::fscanf(f, "%ld", &khz) == 1 && khz > best_f) best_f = khz, best = c;
+    std::fclose(f);
+  }
+  if (best < 0) {
+    KP_LOGW("radio: %s thread: no cpufreq, not pinned", what);
+    return;
+  }
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  CPU_SET(best, &set);
+  const int rc = sched_setaffinity(0, sizeof set, &set);
+  KP_LOGI("radio: %s thread pinned to cpu%d (%.2f GHz): %s", what, best, best_f / 1e6, rc == 0 ? "ok" : "refused");
 }
 
 // One bank of LA words -> int16 I, Q as wsdr_probe writes .cs16 (the LA value x 16): what the decoder was checked on.
@@ -100,9 +126,11 @@ void Radio::open(int fd) {
   _banks = 0;
   _dropped = 0;
   _ddropped = 0;
+  _fdropped = 0;
   _stop = false;
   _rx = std::move(rx);
   _dsp = std::thread([this] { dsp_loop(); });
+  _frontend = std::thread([this] { frontend_loop(); });
   _decoder = std::thread([this] { decode_loop(); });
   _rx->start([this](const uint8_t *b, size_t n, const wsdr::BankMeta &m) {
     on_bank(b, n, m.seq, m.gen, m.fs, m.centre_hz, m.shift_hz);
@@ -114,13 +142,19 @@ void Radio::close() {
   _qcv.notify_all();
   if (_rx) _rx->stop();
   if (_dsp.joinable()) _dsp.join();
+  _fqcv.notify_all();
+  if (_frontend.joinable()) _frontend.join();
+  {
+    std::lock_guard<std::mutex> l(_fqm);
+    _fq.clear();
+  }
   _dqcv.notify_all();
   if (_decoder.joinable()) _decoder.join();
   {
     std::lock_guard<std::mutex> l(_dqm);
     _dq.clear();
   }
-  _fe.reset();
+  _rs.reset();
   if (_rec) {
     std::fclose(_rec);
     _rec = nullptr;
@@ -246,9 +280,14 @@ void Radio::dsp_loop() {
     const bool fresh = epoch != _epoch_seen;
     _epoch_seen = epoch;
     if (fresh) {
-      // a mode change: set the radio up for it (a new watch builds a new front end)
-      _fe.reset();
-      _fe_gen = ~0u;
+      // a mode change: set the radio up for it (a new watch builds a new resampler and front end)
+      _rs.reset();
+      _rs_gen = ~0u;
+      {
+        std::lock_guard<std::mutex> l(_fqm);
+        for (auto &f : _fq) _fpool.push_back(std::move(f.y));
+        _fq.clear();
+      }
       {
         std::lock_guard<std::mutex> l(_dqm);
         for (auto &c : _dq) _dpool.push_back(std::move(c));
@@ -289,12 +328,13 @@ void Radio::dsp_loop() {
       _load = _busy_s / ((t - _load_t0_ms) / 1000.0);
       _busy_s = 0;
       _load_t0_ms = t;
-      if (_fe) _vstat = _fe->status();
       if (++_status_ticks % 5 == 0 && _mode == Mode::Watch)
-        KP_LOGI("status: watch %.1f MHz, cpu front end %.0f%% decode %.0f%%, dropped usb %llu decode %llu, "
-                "restarts %llu, %s carrier %.0f Hz clock %.1f ppm evm %.1f dB, frames %llu dropped %llu, fps %.0f",
-                _watch_hz / 1e6, _load * 100, _dload * 100, (unsigned long long)_dropped.load(),
-                (unsigned long long)_ddropped.load(), (unsigned long long)(_rx ? _rx->status().restarts : 0),
+        KP_LOGI("status: watch %.1f MHz, cpu resample %.0f%% front end %.0f%% decode %.0f%%, dropped usb %llu "
+                "front end %llu decode %llu, restarts %llu, %s carrier %.0f Hz clock %.1f ppm evm %.1f dB, "
+                "frames %llu dropped %llu, fps %.0f",
+                _watch_hz / 1e6, _load * 100, _fload * 100, _dload * 100, (unsigned long long)_dropped.load(),
+                (unsigned long long)_fdropped.load(), (unsigned long long)_ddropped.load(),
+                (unsigned long long)(_rx ? _rx->status().restarts : 0),
                 _vstat.locked ? "locked" : "searching", _vstat.carrier_hz, _vstat.clock_ppm, _vstat.evm_db,
                 (unsigned long long)_vstat.frames, (unsigned long long)_vstat.dropped, _fps);
     }
@@ -309,12 +349,13 @@ void Radio::handle_watch(Bank &b) {
   }
   // ignore banks from before the retune
   if (std::fabs(b.centre_hz + b.shift_hz - req) > 1e3 || b.fs != kFs) return;
-  if (!_fe || b.shift_hz != _fe_shift) {
+  if (!_rs || b.shift_hz != _rs_shift) {
     // the carrier sits at shift_hz (requested - hardware centre) in the samples
-    _fe = std::make_unique<hdz::FrontEnd>(b.shift_hz);
-    _fe_shift = b.shift_hz;
-    KP_LOGI("radio: front end, carrier at %+.3f MHz of the centre %.1f MHz", b.shift_hz / 1e6, b.centre_hz / 1e6);
-  } else if (b.gen != _fe_gen) {
+    _rs = std::make_unique<hdz::Resampler>(b.shift_hz);
+    _rs_shift = b.shift_hz;
+    _watch_id++;
+    KP_LOGI("radio: watching, carrier at %+.3f MHz of the centre %.1f MHz", b.shift_hz / 1e6, b.centre_hz / 1e6);
+  } else if (b.gen != _rs_gen) {
     // same settings: keep the front end; it re-locks onto the restarted stream within a frame
     std::string why;
     if (_rx) why = _rx->status().last_fault;
@@ -322,10 +363,76 @@ void Radio::handle_watch(Bank &b) {
     std::lock_guard<std::mutex> l(_m);
     _faults.add(now_ms());
   }
-  _fe_gen = b.gen;
+  _rs_gen = b.gen;
   unpack(b.data, _iq);
   record_bank(b);
-  _fe->push(_iq.data(), _iq.size() / 2, _on_cells);
+  std::vector<std::complex<float>> y;
+  {
+    std::lock_guard<std::mutex> l(_fqm);
+    if (!_fpool.empty()) {
+      y = std::move(_fpool.back());
+      _fpool.pop_back();
+    }
+  }
+  const size_t pairs = _iq.size() / 2;
+  y.resize(pairs * hdz::Resampler::UP / hdz::Resampler::DOWN + 2);
+  y.resize(_rs->process(_iq.data(), pairs, y.data()));
+  {
+    std::lock_guard<std::mutex> l(_fqm);
+    if (_fq.size() >= kFrontEndQueue) {  // the front end is behind: drop the oldest block (it re-locks), never wait
+      _fpool.push_back(std::move(_fq.front().y));
+      _fq.pop_front();
+      _fdropped++;
+    }
+    _fq.push_back(FBlock{std::move(y), _watch_id, _rs_shift});
+  }
+  _fqcv.notify_one();
+}
+
+void Radio::frontend_loop() {
+  boost_thread("front end");
+  pin_to_fastest_core("front end");
+  std::unique_ptr<hdz::FrontEnd> fe;
+  uint64_t watch = 0;
+  double busy = 0;
+  int64_t t0 = now_ms();
+  while (!_stop) {
+    FBlock blk;
+    bool have = false;
+    {
+      std::unique_lock<std::mutex> l(_fqm);
+      _fqcv.wait_for(l, std::chrono::milliseconds(200), [&] { return !_fq.empty() || _stop; });
+      if (!_fq.empty()) {
+        blk = std::move(_fq.front());
+        _fq.pop_front();
+        have = true;
+      }
+    }
+    if (!have && fe) {  // 200 ms without samples: not watching (or the stream stalled): drop the old status
+      fe.reset();
+      std::lock_guard<std::mutex> l(_m);
+      _vstat = {};
+    }
+    if (have) {
+      const auto ta = std::chrono::steady_clock::now();
+      if (!fe || blk.watch != watch) {
+        fe = std::make_unique<hdz::FrontEnd>(blk.shift);
+        watch = blk.watch;
+      }
+      fe->push_resampled(blk.y.data(), blk.y.size(), _on_cells);
+      busy += std::chrono::duration<double>(std::chrono::steady_clock::now() - ta).count();
+      std::lock_guard<std::mutex> l(_fqm);
+      if (_fpool.size() < kFrontEndQueue) _fpool.push_back(std::move(blk.y));
+    }
+    const int64_t t = now_ms();
+    if (t - t0 >= 1000) {
+      std::lock_guard<std::mutex> l(_m);
+      if (fe) _vstat = fe->status();
+      _fload = busy / ((t - t0) / 1000.0);
+      busy = 0;
+      t0 = t;
+    }
+  }
 }
 
 void Radio::on_cells(const uint8_t *cells, size_t n) {
@@ -504,9 +611,10 @@ std::string Radio::status_json() {
     << ",\"rx_error\":" << jstr(rs.error) << ",\"last_fault\":" << jstr(rs.last_fault)
     << ",\"mode\":\"" << modes[static_cast<int>(_mode)] << "\",\"freq_hz\":" << _req_hz
     << ",\"watch_hz\":" << _watch_hz << ",\"fs\":" << rs.fs << ",\"banks\":" << _banks.load()
-    << ",\"dropped\":" << _dropped.load() << ",\"decode_dropped\":" << _ddropped.load()
+    << ",\"dropped\":" << _dropped.load() << ",\"fe_dropped\":" << _fdropped.load()
+    << ",\"decode_dropped\":" << _ddropped.load()
     << ",\"restarts\":" << rs.restarts << ",\"usb_unstable\":" << (_faults.unstable(t) ? "true" : "false")
-    << ",\"dsp_load\":" << _load << ",\"decode_load\":" << _dload;
+    << ",\"dsp_load\":" << _load << ",\"fe_load\":" << _fload << ",\"decode_load\":" << _dload;
   if (_mode == Mode::Scan) o << ",\"scan_step\":" << _step << ",\"scan_steps\":" << kRaceband.size();
   o << ",\"video\":{\"locked\":" << (_vstat.locked ? "true" : "false") << ",\"carrier_hz\":" << _vstat.carrier_hz
     << ",\"clock_ppm\":" << _vstat.clock_ppm << ",\"evm_db\":" << _vstat.evm_db << ",\"frames\":" << _vstat.frames

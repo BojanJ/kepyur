@@ -42,8 +42,8 @@ def main():
     check(st['mode'] == 'watch' and st['watch_hz'] == 5658e6, 'and watches it', st)
     v = st['video']
     check(v['locked'] and v['fps'] >= 50, 'locked, %.0f fps' % v['fps'], st)
-    check(st['decode_dropped'] == 0 and st['dropped'] == 0, 'nothing dropped (decode %d, usb %d)'
-          % (st['decode_dropped'], st['dropped']), st)
+    check(st.get('fe_dropped') == 0 and st['decode_dropped'] == 0 and st['dropped'] == 0,
+          'nothing dropped (front end %s, decode %d, usb %d)' % (st.get('fe_dropped'), st['decode_dropped'], st['dropped']), st)
 
     st, _ = run(sim, 'off-r1.cs16', ['--scan'], 6)
     check(st['channels'] == [] and st['mode'] == 'idle', 'off-r1 (VTX off) scan: nothing listed, idle', st)

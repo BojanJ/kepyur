@@ -33,6 +33,9 @@ class FrontEnd {
   // on_frame gets one byte per cell (thumb.stream_bits, XOR pattern applied), only for frames whose preamble and
   // whole picture were received while locked.
   void push(const int16_t *iq, size_t pairs, const FrameFn &on_frame);
+  // The same after the resampler: 27 MS/s samples with the carrier at 0 Hz, as Resampler::process writes them (so
+  // the resampler can run on another thread). A front end fed only this way never uses its own resampler.
+  void push_resampled(const std::complex<float> *y, size_t n, const FrameFn &on_frame);
   Status status() const;
   const Profile &profile() const { return prof_; }
 

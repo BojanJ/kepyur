@@ -174,6 +174,30 @@ void decoder_no_alloc(const char *rec) {
   assert(frames >= 10 && g_news == before);
 }
 
+// The resampler run apart (its own thread in the radio) feeding push_resampled gives exactly the picture streams
+// push gives, on 0.5 s of a recording in chunks of 4096 pairs.
+void push_resampled(const char *rec) {
+  constexpr size_t PAIRS = 20000000, CHUNK = 4096;
+  FILE *f = std::fopen(rec, "rb");
+  assert(f);
+  std::vector<int16_t> iq(2 * PAIRS);
+  assert(std::fread(iq.data(), 4, PAIRS, f) == PAIRS);
+  std::fclose(f);
+  std::vector<std::vector<uint8_t>> a, b;
+  hdz::FrontEnd fa(OFFSET), fb(OFFSET);
+  const hdz::FrontEnd::FrameFn to_a = [&](const uint8_t *c, size_t n) { a.emplace_back(c, c + n); };
+  const hdz::FrontEnd::FrameFn to_b = [&](const uint8_t *c, size_t n) { b.emplace_back(c, c + n); };
+  for (size_t at = 0; at < PAIRS; at += CHUNK) fa.push(&iq[2 * at], std::min(CHUNK, PAIRS - at), to_a);
+  hdz::Resampler rs(OFFSET);
+  std::vector<cf> y(CHUNK * 27 / 40 + 2);
+  for (size_t at = 0; at < PAIRS; at += CHUNK) {
+    const size_t n = rs.process(&iq[2 * at], std::min(CHUNK, PAIRS - at), y.data());
+    fb.push_resampled(y.data(), n, to_b);
+  }
+  std::printf("push_resampled: %zu frames, %zu via push\n", b.size(), a.size());
+  assert(a.size() >= 25 && a == b);
+}
+
 }  // namespace
 
 // on_cells_ captures `this`: a copied or moved Decoder would call into the old one (use after free)
@@ -188,6 +212,7 @@ int main(int argc, char **argv) {
   resampler();
   fft();
   if (argc > 1) decoder_no_alloc(argv[1]);
+  if (argc > 1) push_resampled(argv[1]);
   std::puts("unit ok");
   return 0;
 }

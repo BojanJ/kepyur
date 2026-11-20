@@ -1,12 +1,15 @@
 // kepyur-hd radio: one RTL8812BU (wifi-sdr Receiver) + a DSP thread + a decode thread. Copied from kepyur's radio,
 // trimmed to HDZero. Modes:
 //   scan   - tune R1..R8 in turn, keep the channels where the decoder locks (rules.h: list and next watch)
-//   watch  - decode one channel: the DSP thread runs the front end (samples -> picture stream), the decode thread
-//            the block decoder (picture stream -> RGBX frame, to the FrameSink)
+//   watch  - decode one channel on three threads: the DSP thread resamples (40 -> 27 MS/s), the front-end thread
+//            (pinned to the fastest core) turns that into each frame's picture stream, the decode thread runs the
+//            block decoder (picture stream -> RGBX frame, to the FrameSink). Phone bench: no single core keeps up
+//            with the whole decoder; split this way the slowest stage is the front end, 1.5 x real time on the X925.
 // The Receiver's sink only copies banks into a queue (wifi-sdr rule); everything else runs on the DSP thread.
 // Always 40 MS/s, fixed gain (12 dB unless set_gain says otherwise).
 #pragma once
 #include <atomic>
+#include <complex>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -72,7 +75,8 @@ private:
   void record_bank(const Bank &b);
   void handle_scan(Bank &b);
   void scan_step_done();
-  void on_cells(const uint8_t *cells, size_t n);  // DSP thread: one frame's picture stream -> decode queue
+  void frontend_loop();
+  void on_cells(const uint8_t *cells, size_t n);  // front-end thread: one frame's picture stream -> decode queue
 
   FrameSink _frames;
   std::unique_ptr<wsdr::Receiver> _rx;
@@ -104,6 +108,21 @@ private:
   std::thread _dsp;
   std::atomic<bool> _stop{false};
 
+  // front-end thread: 27 MS/s blocks from the DSP thread's resampler, one per bank
+  struct FBlock {
+    std::vector<std::complex<float>> y;
+    uint64_t watch;  // which watch it belongs to (a new one builds a new front end)
+    double shift;    // where the carrier was before the resampler moved it to 0 Hz (the front end's offset)
+  };
+  static constexpr size_t kFrontEndQueue = 256;  // ~50 ms
+  std::thread _frontend;
+  std::mutex _fqm;
+  std::condition_variable _fqcv;
+  std::deque<FBlock> _fq;
+  std::vector<std::vector<std::complex<float>>> _fpool;
+  std::atomic<uint64_t> _fdropped{0};
+  double _fload = 0;  // under _m
+
   // decode thread: picture streams from the front end, one per frame
   static constexpr size_t kDecodeQueue = 4;
   std::thread _decoder;
@@ -116,10 +135,11 @@ private:
 
   // DSP-thread state
   uint64_t _epoch_seen = ~0ull;
-  std::unique_ptr<hdz::FrontEnd> _fe;
-  hdz::FrontEnd::FrameFn _on_cells;
-  uint32_t _fe_gen = ~0u;
-  double _fe_shift = 0;
+  std::unique_ptr<hdz::Resampler> _rs;
+  hdz::FrontEnd::FrameFn _on_cells;  // used by the front-end thread
+  uint64_t _watch_id = 0;
+  uint32_t _rs_gen = ~0u;
+  double _rs_shift = 0;
   std::vector<int16_t> _iq;  // the bank as int16 I, Q (LA value x 16, as .cs16 recordings)
   // scan
   size_t _step = 0;

@@ -102,9 +102,16 @@ void FrontEnd::push(const int16_t *iq, size_t pairs, const FrameFn &on_frame) {
     const double t0 = now();
     const size_t got = rs_.process(iq, n, rs_out_.data());
     prof_.resample += now() - t0;
-    for (size_t i = 0; i < got; i++) ring_[(ny_ + i) & (RING - 1)] = rs_out_[i];
-    ny_ += got;
     iq += 2 * n, pairs -= n;
+    push_resampled(rs_out_.data(), got, on_frame);
+  }
+}
+
+void FrontEnd::push_resampled(const cf *y, size_t n, const FrameFn &on_frame) {
+  while (n) {  // in pieces push's size, so the ring never laps what run() still needs
+    const size_t m = std::min<size_t>(n, 4096 * Resampler::UP / Resampler::DOWN + 2);
+    for (size_t i = 0; i < m; i++) ring_[(ny_ + i) & (RING - 1)] = y[i];
+    ny_ += m, y += m, n -= m;
     run(on_frame);
   }
 }
