@@ -67,7 +67,7 @@ the script prints the recorder's last line; `stale` > 0 there means samples were
 
 | test | what | now |
 |---|---|---|
-| `unit` | sizes; `Decoder` not copyable or movable (its callback points at itself); block parse on 100 000 random inputs and all ones, `decode_frame` on random / empty / short streams (under ASan + UBSan); resampler tones and chunking; FFT; no allocation in `Decoder::push` | pass |
+| `unit` | sizes; `Decoder` not copyable or movable (its callback points at itself); block parse on 100 000 random inputs and all ones, `decode_frame` on random / empty / short streams (under ASan + UBSan); resampler tones and chunking; the rotation table against sin / cos; FFT; no allocation in `Decoder::push` | pass |
 | `blocks_coef` | coefficients of frame 0 equal the Python's, byte for byte, five recordings | identical |
 | `blocks_rgb` | pictures of frames 0–2 within ±1 per channel of `thumb.rgb` | max diff 1, ≤ 0.003 % of pixels differ |
 | `frontend` | picture stream against the Python's, frames both find, carriers 64–80 (the adapter's notch) counted apart; held to the numbers below (mean within 0.05 points, every frame within 0.5 points of the worst, every clean reference frame found, no more frames than the length allows) | see below |
@@ -151,16 +151,26 @@ over the whole file (noise is cheaper than signal). Still to capture: a power in
 | 9 | rotator lanes as split re / im arrays: slower (0.55 s), reverted | 1.2 × | | 0.55 | | | |
 | 10 | resampler 40 taps per phase (Kaiser 55 dB; 81 dB at 15 MHz) instead of 48 | **1.3 ×** | 0.32 | 0.45 | 0.33 | 0.38 | 0.09 |
 | 11 | equalizer: no trig (rotations as half-angle square roots instead of `atan2` / sin / cos), the band in one flat loop, the 16QAM decisions branch-free; same numbers up to rounding (golden cells 100.0000 %) | 1.3 × | | | **0.255** | | |
+| 12 | FFT on split real / imaginary arrays, plain loops (the first pass's four outputs interleave, the others run along the stride); the carrier, then the window's ramp and the pilot correction together, as two multiplies by a table of rotations over the band (were a copy and four rotator passes over all 1024 bins) | 1.7 × | | 0.16 | | | |
+| 13 | pilot fit in float on angles, polynomial `atan2` / sin / cos (no libm, no 24 rotations); the pilot-phase median by counting ranks instead of sorting; rotation tables as 8 chains side by side | 1.7 × | | **0.108** | | | |
+| 14 | equalizer: everything per comb carrier as loops over all 112 (channel, steps, the gains four carriers of every gap at a time), the 180° as the sign of the scale (no flip pass), decisions straight to stream bits, the cells by an index list; band only | 1.9 × | | | **0.145** | | |
+| 15 | resampler: the mixer multiplies by an oscillator table rebuilt every 4096 inputs (the 8 stepping rotators stayed scalar in the ARM build) | 2.0 × | 0.29 | | | | |
+| 16 | colour from three straight arrays (chroma stored at the luma's width; `x >> 1` kept the loop scalar on ARM); the IDCT scans only the coefficients a block can carry (32 luma, 16 chroma) | **2.0 ×** | | | | 0.355 | 0.054 |
 
-Stopped after rounds 8–10 gained under 5 % each (the plan's rule), at **1.3 × real time** on one core of this
-PC with plain SSE2 code (no `-march`), against the 4 × target. Tried and not kept: a sparse IDCT that cuts the
-loops to the nonzero rows and columns (slower: the cut loops stop vectorising), a 32-tap resampler (misses 45
-dB at 15 MHz). Where the rest is (perf, round 10): resampler ≈ 20 %, `decode_frame` ≈ 19 % (IDCT, coefficient
-parse ≈ 0.18 s of it), equalize ≈ 14 %, FFT ≈ 10 %, the rotators ≈ 10 %, `atan2` in the pilot fit ≈ 3 %. Not
-tried, in the order they look worth it: hand-written SIMD with NEON and SSE paths for the resampler's dot
-products and the FFT butterflies; fusing the per-symbol passes over the 1024 bins (rotate, equalize, decide)
-into one; parsing the block stream straight from the cells instead of through 88-byte bit arrays; and, outside
-this measure, splitting the stages over two threads (the caller owns threads).
+Rounds 1–11 stopped at **1.3 × real time** on one core of this PC with plain SSE2 code (no `-march`). Tried and
+not kept: a sparse IDCT that cuts the loops to the nonzero rows and columns (slower: the cut loops stop
+vectorising), a 32-tap resampler (misses 45 dB at 15 MHz).
+
+Rounds 12–16 (2026-11-20) are for the phone throttled and for a Quest 3 (one core about 0.4 of the X925): the
+front end without the resampler went from 0.69 s to **0.25 s** for 2 s of signal on this PC (2.7 ×), the whole
+decoder to 2.0 × real time. No hand-written SIMD: every hot loop is a plain float loop over straight arrays, and
+the NDK's Clang reports each as vectorised (`-Rpass=loop-vectorize`; the per-symbol ones left scalar are the
+24-pilot gather, the 28-per-quarter comb gather and the cell index list). The output is the same up to rounding:
+against round 11, picture cells of `r1-g12`, `gratings-22`, `edges-05`, `levels-10` 100.0000 % equal, `colours`
+99.9999 %; the arm64 build run under `qemu-aarch64` gives the PC's cells for `r1-g12`. Where the rest is: block
+decode 0.355 s (parse about half, IDCT half), resampler 0.29 s (the 40-tap dot products), equalize 0.145 s, FFT
+0.046 s. Not tried: parsing the block stream straight from the cells instead of through 88-byte bit arrays;
+decoding picture rows on two threads (the caller owns threads).
 
 ## Radio: hdz_live and hdz_sim
 
@@ -204,6 +214,21 @@ as the step roots already are. Equalize on the X925 1.9 × faster (0.670 → 0.3
 it, from 19 and none). Throttled to 1.5 GHz (seen after 11 minutes of decoding) the front end needs about 2.4 × at
 full clock; sync + FFT (0.566 s) is now its largest part.
 
+After speed rounds 12–16 (same day; phone hot and charging, SoC 67 °C, so the big cores' clocks moved between runs
+and only cpu0 gave repeatable numbers: an A720 held at 1.9 GHz, about what a Quest 3 core is). Round 11's binary
+and the new one back to back, pinned, twice each (the pairs agree within 2 %):
+
+| cpu0 (A720, 1.9 GHz) | resample | sync + FFT | equalize + demap | block decode | colour | front end without the resampler |
+|---|---|---|---|---|---|---|
+| round 11 | 0.97 s | 1.46 | 0.825 | 0.62 | 0.445 | 2.28 s, 0.88 × |
+| round 16 | 0.77 | **0.425** | **0.392** | 0.64 | 0.368 | **0.82 s, 2.45 ×** |
+
+On such a core each of the radio's three threads now fits: resampler 38 % busy, front end 41 %, block decode +
+colour 50 % (before, the front end alone needed 114 %). On the X925 no run of the new binary held the full clock
+(block decode, the same code, took 0.81 and 1.15 s against 0.376 s for the old binary's one full-clock run);
+scaled by that, sync + FFT is about 0.15 s, equalize 0.165, resample 0.27, colour 0.11: the front end without the
+resampler near 0.32 s (6 × real time, from 2.19 ×). That is an estimate: measure it cool with `scripts/phone.sh bench`.
+
 No core runs the whole decoder in real time, so the app's radio splits it over three threads: the resampler (DSP
 thread, 2.5 × on an X4), the rest of the front end (its own thread, pinned to the fastest core: 1.52 ×) and block
 decode + colour (2.7 × on an X4). The front end on an X4 would not keep up; speed work on it (NEON) is the next
@@ -219,8 +244,8 @@ its speed.
 
 ## How the front end works
 
-- `Resampler`: mix the carrier to 0 Hz, 40 → 27 MS/s with a 27-phase polyphase FIR (48 taps per phase, Kaiser,
-  cutoff 13.3 MHz, 60 dB from 14.9 MHz).
+- `Resampler`: mix the carrier to 0 Hz (an oscillator table, rebuilt from the exact phase every 4096 inputs),
+  40 → 27 MS/s with a 27-phase polyphase FIR (40 taps per phase, Kaiser, cutoff 13.3 MHz, 55 dB from 15 MHz).
 - Acquire: `ofdm.cp_start` over 200 symbols (prefix timing, fine carrier; metric ≥ 0.5), then the whole-carrier
   offset from 64 symbols' power against the band and the empty centre (±6 carriers; refused unless the centre
   is below a quarter of the band's power).
