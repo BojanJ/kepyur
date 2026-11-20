@@ -263,7 +263,7 @@ class MainActivity : Activity() {
         }
         centre.text = msg
         centre.visibility = if (msg.isEmpty()) View.GONE else View.VISIBLE
-        // label: R1 · 5658 MHz · ● locked · 60 fps
+        // label: R1 · 5658 MHz · ● locked · 60 fps · gain 18 dB
         val c = currentChannel(s)
         val lockTxt = if (m == "watch") (if (locked) "● locked" else "○ searching") else m
         label.text = buildString {
@@ -271,6 +271,8 @@ class MainActivity : Activity() {
             if (m == "watch") append("%.0f MHz · ".format(watchingHz / 1e6))
             append(lockTxt)
             if (m == "watch" && locked) append(" · %.0f fps".format(video?.optDouble("fps") ?: 0.0))
+            val gain = s.optDouble("gain_db", -1.0)
+            if (m == "watch" && gain >= 0) append(" · gain %.0f dB".format(gain)).append(if (s.optBoolean("gain_auto")) "" else " fixed")
             if (s.optBoolean("usb_unstable")) append(" · USB unstable")
             val load = s.optDouble("dsp_load")
             val dropped = s.optLong("dropped")

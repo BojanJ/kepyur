@@ -222,7 +222,23 @@ receiver shows an rms of 800–1250: the level alone tells, and it never reads a
 Live (`hdz_live --watch 5658`, 40 s, the VTX switched off and on): 12 dB, level 118–186, 60 fps, evm −20.8 to
 −21.7 dB while it was on; off, the gain went 12 → 49.4 dB in seven changes (1.4 s; noise there reads 59–99); on
 again, 49 → 36 → 21 → 13 dB in three changes (0.6 s), then 60 fps at 13.4 dB, level 118–162. 0 stream restarts.
-Not tried: a weak signal (range), a moving one, the phone.
+Not tried: a moving signal, the phone.
+
+Range, the VTX carried away and set down, fixed 12 dB against automatic in turns (`hdz_live --watch 5658 --gain
+12|auto`, 10 s each, three pairs, the first 2 s of each left out):
+
+| spot | gain | level | fps | evm dB |
+|---|---|---|---|---|
+| nearer | 12 | 51–120 | 60 / 60 / 60 | −19.7 / −19.7 / −20.7 |
+| nearer | auto: 18 | 96–181 | 60 / 60 / 60 | −20.7 / −20.8 / −21.1 |
+| between | 12 | 7–10 | 0 / 0 / 0 | −9.0 / −7.9 / −9.2 |
+| between | auto: 36 | 94–137 | 47 / 45 / 41 | −16.5 / −13.3 / −14.0 |
+| farther | 12 | 5–11 | 0 / 0 / 0 | −6.0 / −7.2 / −6.4 |
+| farther | auto: 40–42 | 95–199 | 17 / 20 / 38 | −11.1 / −11.4 / −13.2 |
+
+At the farther spot the signal is about 5 rms at 12 dB, on the ADC's noise of 2.5: no picture. With the gain at 41 dB
+it is the receiver's own noise that limits (21 rms under a level of about 150) and a broken picture comes through.
+One gain per run, no hunting, 0 stream restarts.
 
 ## Phone bench (vivo X200 Pro, 2026-11-20)
 
