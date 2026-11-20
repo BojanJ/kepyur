@@ -43,6 +43,10 @@ add_test(NAME noise COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/te
 add_test(NAME offset COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_frontend.py --offset ${CMAKE_BINARY_DIR}/hdz_replay)
 add_test(NAME stress COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_stress.py ${CMAKE_BINARY_DIR}/hdz_replay)
 add_test(NAME timeline COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_frontend.py --timeline ${CMAKE_BINARY_DIR}/hdz_replay)
+add_executable(hdz_overload tests/overload.cpp)
+target_link_libraries(hdz_overload PRIVATE hdz_dsp)
+target_compile_options(hdz_overload PRIVATE -O2 -Wall -Wextra)
+add_test(NAME overload COMMAND hdz_overload ${HDZ_ROOT}/spike/out/stress/loop.cs16)
 add_test(NAME pipe COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_frontend.py --pipe ${CMAKE_BINARY_DIR}/hdz_replay)
 endif()
 

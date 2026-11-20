@@ -52,6 +52,7 @@ class FrontEnd {
 
   static constexpr uint64_t RING = 1 << 19;  // 27 MS/s samples kept: 19 ms, more than the 200 symbols acquire reads
   static constexpr int BACK = 8;             // the FFT window starts this many samples inside the prefix
+  static constexpr uint64_t NO_FRAME = 12800;  // symbols (0.5 s, 30 frames) locked without a picture: unlock
 
   const double offset_hz_;
   const int avg_;                // symbols in the channel window (4 x avg_cycles)
@@ -88,6 +89,7 @@ class FrontEnd {
   // frames
   int special_run_ = 0;
   uint64_t sym_out_ = 0;         // index of the next symbol equalize_out handles
+  uint64_t last_frame_sym_ = 0;  // symbol that completed the last frame (or 0 at lock)
   bool in_frame_ = false;
   uint64_t frame_start_ = 0;
   uint64_t last_start_ = 0;

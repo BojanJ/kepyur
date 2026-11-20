@@ -79,6 +79,7 @@ the script prints the recorder's last line; `stale` > 0 there means samples were
 | `timeline` | `cut30` from 7 s for 13 s (VTX off 8.25–17.65 s): `--frames` gives 60 frames a second through the outage | 779 of 780 |
 | `pipe` | `r1-g12` read from a pipe, as `live.sh` feeds it: the same frames as from the file | same |
 | `stress` | made-up long recordings (`spike/make_stress.py` → `spike/out/stress/`): every frame equals one of the `r1-g12` run | see below |
+| `overload` | the front end falling behind (`hdz_overload`: `loop` resampled in banks, from 2 s to 4 s only random runs of them, as the radio's full queue passes on): a picture within 1 s of the drops ending, six seeds. Before the no-picture watchdog (locked 0.5 s without a picture → unlock) seed 4 stayed locked at evm −8 dB with no picture, as the phone did for 20 s | 0.03 s, every seed |
 | `radio_unit` | the radio's rules (`radio/rules.cpp`): scan list merge, what is watched after a scan (a scan that finds nothing keeps the channel being watched), stream restarts → `usb_unstable`, EVM → bars | pass |
 | `sim` | `hdz_sim` (the radio against a recording played as a tunable adapter, real time): `r1-g12` scan lists R1 only and watches it, locked, ≥ 50 fps, nothing dropped; `off-r1` scan lists nothing and idles; a watch gives whole 960 × 720 frames | R1, 56–58 fps |
 

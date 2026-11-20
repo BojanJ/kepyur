@@ -185,7 +185,7 @@ bool FrontEnd::acquire() {
   have_ref_ = false;
   std::fill(ph_votes_, ph_votes_ + 4, 0.0f);
   bad_ = 0;
-  sym_in_ = sym_out_ = 0;
+  sym_in_ = sym_out_ = last_frame_sym_ = 0;
   std::fill(h2_sum_.begin(), h2_sum_.end(), 0.0);
   std::fill(h2_cnt_.begin(), h2_cnt_.end(), 0);
   special_run_ = 0;
@@ -292,6 +292,12 @@ void FrontEnd::track(const FrameFn &on_frame) {
     prof_.sync_fft += now() - t0;
     // the window holds symbols sym_in_ - avg_ .. sym_in_ - 1: equalize the one at its centre
     if (sym_in_ >= uint64_t(avg_ / 2)) equalize_out(on_frame);
+    // locked but no picture for 0.5 s: a lock taken across gaps in the samples can settle with the window off the
+    // symbols while the continual pilots (the same every symbol) still look coherent; start over
+    if (sym_out_ > last_frame_sym_ + NO_FRAME) {
+      unlock();
+      return;
+    }
   }
 }
 
@@ -375,6 +381,7 @@ bool FrontEnd::equalize_symbol() {
   if (s != frame_start_ + FRAME - 1) return false;
   in_frame_ = false;
   frames_++;
+  last_frame_sym_ = s;
   return true;
 }
 
