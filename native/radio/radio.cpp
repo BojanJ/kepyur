@@ -28,6 +28,7 @@ constexpr double kFs = 40e6;
 constexpr int kRate = 1;              // rate_sel: 40 MS/s (HDZero occupies 23.4 MHz)
 constexpr double kScanCapture = 0.03; // s of IQ per scan step: the decoder's lock-on reads ~10 ms, then tracks
 constexpr int kSettleBanks = 40;      // ~8 ms after a retune
+constexpr int kGainBanks = 488;       // the gain controller's stretch: 100 ms
 
 // Raise this thread's priority (the USB stream thread must never miss a chip deadline; the DSP thread
 // must keep up). Best effort: logs what the OS allowed.
@@ -77,7 +78,7 @@ void Radio::open(int fd) {
   {
     std::lock_guard<std::mutex> l(_m);
     s.agc = _gain_db < 0;
-    if (_gain_db >= 0) s.gain_db = _gain_db;
+    s.gain_db = _gain_db >= kGainAuto ? kGainStart : std::max(_gain_db, 0.0);
   }
   KP_LOGI("radio: opening adapter (%s)", fd >= 0 ? "Android fd" : "bus scan");
   rx->open(wsdr::kPid8812bu, s, -1, {}, fd);
@@ -92,6 +93,7 @@ void Radio::open(int fd) {
   {
     std::lock_guard<std::mutex> l(_m);
     _superspeed = caps.superspeed;
+    _gain_max = caps.gain_max;
     _chip = caps.chip;
     _open = true;
     _mode = Mode::Idle;
@@ -183,7 +185,8 @@ void Radio::tune(double hz) {
   {
     std::lock_guard<std::mutex> l(_m);
     s.agc = _gain_db < 0;
-    if (_gain_db >= 0) s.gain_db = _gain_db;
+    s.gain_db = _gain_db >= kGainAuto ? _agc.gain() : std::max(_gain_db, 0.0);
+    _gain_now = s.agc ? -1 : s.gain_db;
   }
   _rx->set(s);
   std::lock_guard<std::mutex> l(_m);
@@ -258,6 +261,9 @@ void Radio::dsp_loop() {
       // a mode change: set the radio up for it (a new watch builds a new resampler and front end)
       _rs.reset();
       _rs_gen = ~0u;
+      _agc = GainControl(kGainStart, _gain_max);
+      _lv_power = 0;
+      _lv_banks = 0;
       {
         std::lock_guard<std::mutex> l(_fqm);
         for (auto &f : _fq) _fpool.push_back(std::move(f.y));
@@ -306,12 +312,12 @@ void Radio::dsp_loop() {
       if (++_status_ticks % 5 == 0 && _mode == Mode::Watch)
         KP_LOGI("status: watch %.1f MHz, cpu resample %.0f%% front end %.0f%% decode %.0f%%, dropped usb %llu "
                 "front end %llu decode %llu, restarts %llu, re-pins %llu, %s carrier %.0f Hz clock %.1f ppm evm %.1f dB, "
-                "frames %llu dropped %llu, fps %.0f",
+                "frames %llu dropped %llu, fps %.0f, gain %.0f dB level %.0f",
                 _watch_hz / 1e6, _load * 100, _fload * 100, _dload * 100, (unsigned long long)_dropped.load(),
                 (unsigned long long)_fdropped.load(), (unsigned long long)_ddropped.load(),
                 (unsigned long long)(_rx ? _rx->status().restarts : 0), (unsigned long long)_repins.load(),
                 _vstat.locked ? "locked" : "searching", _vstat.carrier_hz, _vstat.clock_ppm, _vstat.evm_db,
-                (unsigned long long)_vstat.frames, (unsigned long long)_vstat.dropped, _fps);
+                (unsigned long long)_vstat.frames, (unsigned long long)_vstat.dropped, _fps, _gain_now, _level_rms);
     }
   }
 }
@@ -341,6 +347,7 @@ void Radio::handle_watch(Bank &b) {
   _rs_gen = b.gen;
   unpack(b.data, _iq);
   record_bank(b);
+  gain_bank();
   std::vector<std::complex<float>> y;
   {
     std::lock_guard<std::mutex> l(_fqm);
@@ -362,6 +369,34 @@ void Radio::handle_watch(Bank &b) {
     _fq.push_back(FBlock{std::move(y), _watch_id, _rs_shift});
   }
   _fqcv.notify_one();
+}
+
+void Radio::gain_bank() {
+  // shortcut: every 16th sample and no DC removal (the chip's DC is ~2.4 of 2048, far under kLow)
+  for (size_t i = 0; i + 1 < _iq.size(); i += 32) {
+    const double a = _iq[i] / 16.0, q = _iq[i + 1] / 16.0;
+    _lv_power += a * a + q * q;
+  }
+  if (++_lv_banks < kGainBanks) return;
+  const double rms = std::sqrt(_lv_power / (kGainBanks * (_iq.size() / 32)));
+  _lv_power = 0;
+  _lv_banks = 0;
+  bool follow;
+  {
+    std::lock_guard<std::mutex> l(_m);
+    _level_rms = rms;
+    follow = _gain_db >= kGainAuto && _gain_max > 0;
+  }
+  if (!follow) return;
+  const double before = _agc.gain(), g = _agc.update(rms);
+  if (g == before) return;
+  // the gain alone: the stream applies it while it runs (wifi-sdr FINDINGS "Gain changes while streaming")
+  wsdr::RxSettings s = _rx->settings();
+  s.gain_db = g;
+  _rx->set(s);
+  KP_LOGD("gain: level %.0f, %.0f -> %.0f dB", rms, before, g);
+  std::lock_guard<std::mutex> l(_m);
+  _gain_now = g;
 }
 
 void Radio::frontend_loop() {
@@ -594,7 +629,9 @@ std::string Radio::status_json() {
     << ",\"dropped\":" << _dropped.load() << ",\"fe_dropped\":" << _fdropped.load() << ",\"repins\":" << _repins.load()
     << ",\"decode_dropped\":" << _ddropped.load()
     << ",\"restarts\":" << rs.restarts << ",\"usb_unstable\":" << (_faults.unstable(t) ? "true" : "false")
-    << ",\"dsp_load\":" << _load << ",\"fe_load\":" << _fload << ",\"decode_load\":" << _dload;
+    << ",\"dsp_load\":" << _load << ",\"fe_load\":" << _fload << ",\"decode_load\":" << _dload
+    << ",\"gain_db\":" << _gain_now << ",\"gain_auto\":" << (_gain_db >= kGainAuto ? "true" : "false")
+    << ",\"level\":" << _level_rms;
   if (_mode == Mode::Scan) o << ",\"scan_step\":" << _step << ",\"scan_steps\":" << kRaceband.size();
   o << ",\"video\":{\"locked\":" << (_vstat.locked ? "true" : "false") << ",\"carrier_hz\":" << _vstat.carrier_hz
     << ",\"clock_ppm\":" << _vstat.clock_ppm << ",\"evm_db\":" << _vstat.evm_db << ",\"frames\":" << _vstat.frames

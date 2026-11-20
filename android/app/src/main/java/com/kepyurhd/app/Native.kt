@@ -16,7 +16,7 @@ object Native {
     /** Scan R1..R8, then watch (the channel watched before if found, else the best). */
     @JvmStatic external fun scan()
     @JvmStatic external fun watch(hz: Double)
-    /** Debug: gain from the next tune on: dB (default 12); < 0 = the chip's AGC. */
+    /** Debug: gain from the next tune on: 999 = follows the signal (the default); 0..49 = fixed, dB; < 0 = the chip's AGC. */
     @JvmStatic external fun setGain(db: Double)
     /** Debug: save the next [seconds] of watched IQ as [prefix].cs16 + .json. */
     @JvmStatic external fun record(seconds: Double, prefix: String)

@@ -175,13 +175,14 @@ decoding picture rows on two threads (the caller owns threads).
 ## Radio: hdz_live and hdz_sim
 
 ```
-hdz_live [--scan | --watch MHZ] [--frames] [--gain DB] [--record SECONDS PREFIX] [-v]
+hdz_live [--scan | --watch MHZ] [--frames] [--gain DB|auto] [--record SECONDS PREFIX] [-v]
 HDZ_SIM_FILE=spike/rec/r1-g12.cs16 [HDZ_SIM_CENTRE=5660e6] hdz_sim ...     # the same, against a recording
 hdz_live --scan --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 960x720 -framerate 60 -fflags nobuffer -i -
 ```
 
 The app's radio on the desktop (the adapter on this PC): scan R1–R8 (tune each carrier, 30 ms of samples, a fresh
-front end: listed if it locks), then watch. Status JSON on stderr once a second. Always 40 MS/s, fixed gain 12 dB.
+front end: listed if it locks), then watch. Status JSON on stderr once a second. Always 40 MS/s; the gain follows the
+signal during a watch unless `--gain DB` fixes it (below).
 Watching runs on three threads: the DSP thread unpacks banks (int16 = LA × 16, as `.cs16`) and resamples, the
 front-end thread (pinned to the core with the highest max frequency) makes each frame's picture stream, the decode
 thread turns it into RGBX. Each queue drops its oldest entry when full (`fe_dropped`, `decode_dropped`), never waits.
@@ -189,6 +190,39 @@ thread turns it into RGBX. Each queue drops its oldest entry when full (`fe_drop
 `spike/rec/radio-r1.cs16` (2026-11-20, VTX on R1 at about 3 m, recorded by `hdz_live --watch 5658 --record 2`, i.e.
 through kepyur's wifi-sdr branch, not `wsdr_probe`): `hdz_replay --offset -2e6` gives 119 frames, dropped 0, evm
 −20.4 dB (`r1-g12`: 119, −21.2 dB). Live, `hdz_live --scan`: R1 found (the only one), then 3179 frames in 53 s at 60 fps, nothing dropped, evm −21.0 to −21.5 dB.
+
+### Gain (2026-11-20, T4U on the PC, R1, VTX at about 3 m)
+
+During a watch the gain follows the level of the samples (`rules.h` `GainControl`; status `gain_db`, `gain_auto`,
+`level`): every 100 ms the rms (12-bit ADC units) is compared with 85–260; outside it the gain moves towards 150
+in whole dB, at most 6 up or 18 down, and the next 100 ms are skipped. Every watch starts at 12 dB and a scan stays
+there. A change does not restart the stream (wifi-sdr FINDINGS "Gain changes while streaming"). `--gain DB` (the
+app: `--ef gain DB`) fixes the gain, `auto` (the app: 999) follows again, below 0 is the chip's own AGC.
+
+Why, VTX off, noise against gain: 1.9 / 1.6 / 2.5 / 2.4 / 3.8 / 6.1 / 12.0 / 21 / 41 rms at 0 / 6 / 12 / 18 / 24 /
+30 / 36 / 42 / 47 dB. From 30 dB up it follows the gain (the receiver's own noise); at 12 dB that would be 0.8, so
+about 2.4 is the ADC's and a weak signal at 12 dB sits up to 10 dB deeper in noise than it has to.
+
+VTX on, one 0.5 s recording per gain (the level drifted between them):
+
+| gain dB | rms | kurtosis of I | peak | frames | evm dB |
+|---|---|---|---|---|---|
+| 0 | 21 | 3.11 | 76 | 29 | −15.6 |
+| 5.7 | 51 | 3.34 | 214 | 29 | −19.5 |
+| 12.3 | 64 | 4.12 | 291 | 29 | −20.4 |
+| 18.1 | 191 | 3.02 | 657 | 29 | −20.7 |
+| 23.8 | 411 | 3.07 | 1105 | 29 | −20.8 |
+| 29.4 | 810 | 2.09 | 1235 | 0 | −14.7 |
+| 35.1 | 1111 | 1.49 | 1407 | 0 | −11.6 |
+| 49.4 | 1248 | 1.31 | 1492 | 0 | −10.2 |
+
+The receiver limits at a peak near 1250–1500, below the ADC's 2047 (so nothing reports clipping), and an overloaded
+receiver shows an rms of 800–1250: the level alone tells, and it never reads above the true one.
+
+Live (`hdz_live --watch 5658`, 40 s, the VTX switched off and on): 12 dB, level 118–186, 60 fps, evm −20.8 to
+−21.7 dB while it was on; off, the gain went 12 → 49.4 dB in seven changes (1.4 s; noise there reads 59–99); on
+again, 49 → 36 → 21 → 13 dB in three changes (0.6 s), then 60 fps at 13.4 dB, level 118–162. 0 stream restarts.
+Not tried: a weak signal (range), a moving one, the phone.
 
 ## Phone bench (vivo X200 Pro, 2026-11-20)
 

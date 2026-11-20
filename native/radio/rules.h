@@ -1,6 +1,6 @@
 // The radio's rules, kept apart from the hardware so they can be tested: which channels a scan visits, how a
 // scan's sightings merge into the list and what is watched next (kepyur's scan_step_done), when stream restarts
-// count as an unstable USB link, and signal bars from the decoder's EVM.
+// count as an unstable USB link, signal bars from the decoder's EVM, and the gain that follows the signal level.
 #pragma once
 #include <array>
 #include <cstdint>
@@ -42,5 +42,24 @@ class FaultWindow {
 
 // 1..4 bars: -13 dB -> 1, -16 -> 2, -19 -> 3, -22 -> 4.
 int evm_bars(float evm_db);
+
+// The gain during a watch, from the level of the samples (rms in 12-bit ADC units). Too little gain leaves a
+// weak signal under the ADC's own noise, too much overloads the receiver (native/README.md "Gain"). Outside
+// kLow..kHigh the gain moves towards kTarget in whole dB, at most kUp up and kDown down per stretch, and the
+// stretch after a change is skipped (it holds samples of both gains). MEASURED: clean at rms 411, overloaded at
+// 810; an overloaded receiver limits at rms ~1250, so the level it shows is never above the true one and a
+// large step down cannot overshoot (kDown is what 1250 asks for).
+class GainControl {
+ public:
+  static constexpr double kTarget = 150, kLow = 85, kHigh = 260;  // rms
+  static constexpr double kUp = 6, kDown = 18;                    // dB per change
+  explicit GainControl(double gain_db = 12, double max_db = 0) : gain_(gain_db), max_(max_db) {}
+  double update(double rms);  // one stretch of samples; returns the gain to use from now on
+  double gain() const { return gain_; }
+
+ private:
+  double gain_, max_;
+  bool skip_ = false;
+};
 
 }  // namespace kp

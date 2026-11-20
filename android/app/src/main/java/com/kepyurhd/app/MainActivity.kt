@@ -100,12 +100,12 @@ class MainActivity : Activity() {
         debugExtras(intent)
     }
 
-    /** adb shell am start -n com.kepyurhd.app/.MainActivity --ef gain 12 --ef record 2 */
+    /** adb shell am start -n com.kepyurhd.app/.MainActivity --ef gain 12 --ef record 2   (gain 999: follow the signal again) */
     private fun debugExtras(i: Intent) {
         if (i.hasExtra("gain")) {
             val g = i.getFloatExtra("gain", 12f).toDouble()
             Native.setGain(g)
-            Native.log("debug: gain ${if (g < 0) "AGC" else "$g dB"}")
+            Native.log("debug: gain ${if (g < 0) "AGC" else if (g >= 999) "auto" else "$g dB"}")
             if (watchingHz > 0 && state == State.RUNNING) Native.watch(watchingHz)
         }
         if (i.hasExtra("record")) {

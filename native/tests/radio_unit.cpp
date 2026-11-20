@@ -1,6 +1,7 @@
 // Radio rules (scan list, next watch, USB faults, signal bars): plain asserts, exit code.
 #undef NDEBUG
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 
 #include "cores.h"
@@ -105,7 +106,30 @@ static void test_keep_on_core() {
   assert(sched_setaffinity(0, sizeof all, &all) == 0);
 }
 
+static void test_gain_control() {
+  GainControl g(12, 49.4);
+  assert(g.update(150) == 12 && g.update(86) == 12 && g.update(259) == 12);  // in range: nothing
+  assert(g.update(75) == 18);    // 6 dB low
+  assert(g.update(1) == 18);     // the stretch after a change is skipped
+  assert(g.update(150) == 18);
+  assert(g.update(2) == 24);     // far too low: at most 6 dB up at a time
+  g.update(150);
+  assert(g.update(300) == 18);   // 6 dB high
+  g.update(150);
+  assert(g.update(1250) == 0);   // overloaded: 18 dB down, stopped by the bottom
+  assert(g.update(150) == 0 && g.update(2000) == 0);  // no skip without a change
+  GainControl hot(49.4, 49.4);   // the VTX comes on while the gain sits at the top
+  assert(std::fabs(hot.update(1250) - 31.4) < 1e-9);
+  hot.update(1250);
+  assert(std::fabs(hot.update(900) - 15.4) < 1e-9);
+  GainControl top(48, 49.4);
+  assert(top.update(1) == 49.4 && top.update(1) == 49.4 && top.update(1) == 49.4);
+  GainControl none(12, 0);       // a receiver without a gain range (the simulator)
+  assert(none.update(1e4) == 0);
+}
+
 int main() {
+  test_gain_control();
   test_scan_nothing_ever();
   test_scan_nothing_keeps_watched_channel();
   test_scan_best_first();

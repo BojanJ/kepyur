@@ -6,7 +6,7 @@
 //            block decoder (picture stream -> RGBX frame, to the FrameSink). Phone bench: no single core keeps up
 //            with the whole decoder; split this way the slowest stage is the front end, 1.5 x real time on the X925.
 // The Receiver's sink only copies banks into a queue (wifi-sdr rule); everything else runs on the DSP thread.
-// Always 40 MS/s, fixed gain (12 dB unless set_gain says otherwise).
+// Always 40 MS/s. The gain follows the signal level during a watch (rules.h GainControl) unless set_gain fixes it.
 #pragma once
 #include <atomic>
 #include <complex>
@@ -51,7 +51,9 @@ public:
   void scan(double prefer_hz = 0);
   void watch(double hz);  // a carrier, e.g. 5658e6
   void idle();
-  // Gain for the next tune: dB (default 12); < 0 = the chip's AGC (debug only: AGC steps upset the equaliser).
+  // Gain from the next tune on: >= kGainAuto (the default) follows the signal level during a watch, starting
+  // from kGainStart; 0 .. 49 = fixed, dB; < 0 = the chip's AGC (debug only: its steps upset the equaliser).
+  static constexpr double kGainAuto = 999, kGainStart = 12;
   void set_gain(double db);
   // Debug: save the next `seconds` of watched IQ as PREFIX.cs16 + PREFIX.json (hdz_replay reads them).
   void record(double seconds, const std::string &prefix);
@@ -73,6 +75,7 @@ private:
   void tune(double hz);
   void handle_watch(Bank &b);
   void record_bank(const Bank &b);
+  void gain_bank();  // DSP thread: the level of the bank in _iq, and the gain that follows it
   void handle_scan(Bank &b);
   void scan_step_done();
   void frontend_loop();
@@ -84,7 +87,8 @@ private:
   Mode _mode = Mode::Idle;
   uint64_t _mode_epoch = 0;  // bumped on every mode change; the DSP thread restarts its state
   double _watch_hz = 0, _req_hz = 0;
-  double _gain_db = 12;
+  double _gain_db = kGainAuto;
+  double _gain_now = kGainStart, _level_rms = 0;  // status: the gain in use, the level of the last stretch
   // recording (DSP thread writes; the request is under _m)
   double _rec_req_s = 0;
   std::string _rec_req_prefix;
@@ -141,6 +145,10 @@ private:
   uint32_t _rs_gen = ~0u;
   double _rs_shift = 0;
   std::vector<int16_t> _iq;  // the bank as int16 I, Q (LA value x 16, as .cs16 recordings)
+  GainControl _agc;
+  double _gain_max = 0;      // the receiver's range (0: none, the gain stays where it is)
+  double _lv_power = 0;      // sum of I^2 + Q^2 over the stretch so far
+  int _lv_banks = 0;
   // scan
   size_t _step = 0;
   int _settle = 0;

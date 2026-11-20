@@ -30,6 +30,18 @@ bool FaultWindow::unstable(int64_t now_ms) const {
   return t_.size() >= 3 && now_ms - t_.front() <= 5000;
 }
 
+double GainControl::update(double rms) {
+  if (skip_) {
+    skip_ = false;
+    return gain_;
+  }
+  if (rms >= kLow && rms <= kHigh) return gain_;
+  const double want = 20 * std::log10(kTarget / std::max(rms, 1e-3));
+  const double g = std::clamp(gain_ + std::round(std::clamp(want, -kDown, kUp)), 0.0, max_);
+  skip_ = g != gain_;
+  return gain_ = g;
+}
+
 int evm_bars(float evm_db) {
   return std::clamp(static_cast<int>(std::floor((-evm_db - 10) / 3)), 1, 4);
 }
