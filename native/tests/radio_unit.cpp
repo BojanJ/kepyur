@@ -1,0 +1,99 @@
+// Radio rules (scan list, next watch, USB faults, signal bars): plain asserts, exit code.
+#undef NDEBUG
+#include <cassert>
+#include <cstdio>
+
+#include "rules.h"
+
+using namespace kp;
+
+static const Channel *find(const std::vector<Channel> &l, const char *name) {
+  for (const auto &c : l)
+    if (c.name == name) return &c;
+  return nullptr;
+}
+
+static void test_scan_nothing_ever() {
+  std::vector<Channel> list;
+  assert(finish_scan(list, {}, 0, 1000000) == 0);
+  assert(list.empty());
+}
+
+static void test_scan_nothing_keeps_watched_channel() {
+  const int64_t now = 1000000;
+  std::vector<Channel> list{{"R1", 5658e6, -20, now - 120000}};
+  assert(finish_scan(list, {}, 5658e6, now) == 5658e6);
+  assert(list.size() == 1 && find(list, "R1"));
+}
+
+static void test_scan_best_first() {
+  const int64_t now = 1000000;
+  std::vector<Channel> list;
+  const std::vector<Channel> found{{"R1", 5658e6, -15, now}, {"R4", 5769e6, -20, now}};
+  assert(finish_scan(list, found, 0, now) == 5769e6);
+  assert(list.size() == 2 && list[0].name == "R4" && list[1].name == "R1");
+}
+
+static void test_scan_merge_rule() {
+  std::vector<Channel> list{{"R1", 5658e6, -20, 1000}};
+  finish_scan(list, {{"R1", 5658e6, -16, 2000}}, 0, 2000);  // much worse: keep the old reading, update when seen
+  assert(list.size() == 1 && list[0].evm_db == -20 && list[0].seen_ms == 2000);
+  finish_scan(list, {{"R1", 5658e6, -18, 3000}}, 0, 3000);  // within 3 dB: the newer reading wins
+  assert(list.size() == 1 && list[0].evm_db == -18 && list[0].seen_ms == 3000);
+}
+
+static void test_scan_prefers_watched_over_best() {
+  const int64_t now = 1000000;
+  std::vector<Channel> list;
+  const std::vector<Channel> found{{"R1", 5658e6, -22, now}, {"R4", 5769e6, -15, now}};
+  assert(finish_scan(list, found, 5769e6, now) == 5769e6);
+}
+
+static void test_scan_old_channels_not_auto_watched() {
+  // nothing watched before, only a channel last seen 2 minutes ago: go idle (kepyur: seen in the last 60 s)
+  const int64_t now = 1000000;
+  std::vector<Channel> list{{"R3", 5732e6, -20, now - 120000}};
+  assert(finish_scan(list, {}, 0, now) == 0);
+  assert(list.size() == 1);
+}
+
+static void test_fault_window() {
+  FaultWindow f;
+  f.add(0);
+  f.add(1000);
+  assert(!f.unstable(1000));
+  f.add(2000);
+  assert(f.unstable(2000));
+  assert(!f.unstable(7001));
+  f.clear();
+  assert(!f.unstable(2000));
+}
+
+static void test_evm_bars() {
+  assert(evm_bars(-13) == 1);
+  assert(evm_bars(-16) == 2);
+  assert(evm_bars(-19) == 3);
+  assert(evm_bars(-22) == 4);
+  assert(evm_bars(-40) == 4);
+  assert(evm_bars(-5) == 1);
+}
+
+static void test_raceband() {
+  assert(kRaceband.size() == 8);
+  assert(std::string(kRaceband[0].first) == "R1" && kRaceband[0].second == 5658e6);
+  assert(std::string(kRaceband[7].first) == "R8" && kRaceband[7].second == 5917e6);
+}
+
+int main() {
+  test_scan_nothing_ever();
+  test_scan_nothing_keeps_watched_channel();
+  test_scan_best_first();
+  test_scan_merge_rule();
+  test_scan_prefers_watched_over_best();
+  test_scan_old_channels_not_auto_watched();
+  test_fault_window();
+  test_evm_bars();
+  test_raceband();
+  std::puts("radio_unit: ok");
+  return 0;
+}

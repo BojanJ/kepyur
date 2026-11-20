@@ -1,0 +1,144 @@
+// kepyur-hd radio: one RTL8812BU (wifi-sdr Receiver) + a DSP thread + a decode thread. Copied from kepyur's radio,
+// trimmed to HDZero. Modes:
+//   scan   - tune R1..R8 in turn, keep the channels where the decoder locks (rules.h: list and next watch)
+//   watch  - decode one channel: the DSP thread runs the front end (samples -> picture stream), the decode thread
+//            the block decoder (picture stream -> RGBX frame, to the FrameSink)
+// The Receiver's sink only copies banks into a queue (wifi-sdr rule); everything else runs on the DSP thread.
+// Always 40 MS/s, fixed gain (12 dB unless set_gain says otherwise).
+#pragma once
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "hdz.h"
+#include "rules.h"
+
+namespace wsdr {
+class Receiver;
+}
+
+namespace kp {
+
+using FrameSink = std::function<void(const uint8_t *rgbx)>;  // hdz::W x hdz::H x 4, valid during the call
+
+class Radio {
+public:
+  explicit Radio(FrameSink frames);
+  ~Radio();
+  Radio(const Radio &) = delete;
+  Radio &operator=(const Radio &) = delete;
+
+  // fd >= 0: the adapter behind this usbfs fd (Android); fd < 0: the first 8812BU on the bus (desktop).
+  // Blocking (~5 s chip bring-up). Throws std::exception with a user-presentable message.
+  void open(int fd);
+  void close();
+  bool is_open() const;
+  bool superspeed() const;
+
+  // Scan R1..R8, then watch: the channel watched before (or prefer_hz) if listed, else the best seen now; a scan
+  // that finds nothing goes back to the channel being watched, or idles if there was none.
+  void scan(double prefer_hz = 0);
+  void watch(double hz);  // a carrier, e.g. 5658e6
+  void idle();
+  // Gain for the next tune: dB (default 12); < 0 = the chip's AGC (debug only: AGC steps upset the equaliser).
+  void set_gain(double db);
+  // Debug: save the next `seconds` of watched IQ as PREFIX.cs16 + PREFIX.json (hdz_replay reads them).
+  void record(double seconds, const std::string &prefix);
+
+  std::string status_json();  // for the UI (polled)
+  std::vector<Channel> channels();
+
+private:
+  enum class Mode { Idle, Scan, Watch };
+  struct Bank {
+    std::vector<uint8_t> data;
+    uint64_t seq;
+    uint32_t gen;
+    double fs, centre_hz, shift_hz;
+  };
+  void dsp_loop();
+  void decode_loop();
+  void on_bank(const uint8_t *b, size_t n, uint64_t seq, uint32_t gen, double fs, double centre, double shift);
+  void tune(double hz);
+  void handle_watch(Bank &b);
+  void record_bank(const Bank &b);
+  void handle_scan(Bank &b);
+  void scan_step_done();
+  void on_cells(const uint8_t *cells, size_t n);  // DSP thread: one frame's picture stream -> decode queue
+
+  FrameSink _frames;
+  std::unique_ptr<wsdr::Receiver> _rx;
+  mutable std::mutex _m;  // mode, channels, status fields below
+  Mode _mode = Mode::Idle;
+  uint64_t _mode_epoch = 0;  // bumped on every mode change; the DSP thread restarts its state
+  double _watch_hz = 0, _req_hz = 0;
+  double _gain_db = 12;
+  // recording (DSP thread writes; the request is under _m)
+  double _rec_req_s = 0;
+  std::string _rec_req_prefix;
+  FILE *_rec = nullptr;
+  std::string _rec_prefix;
+  uint64_t _rec_left = 0, _rec_samples = 0;
+  double _rec_fs = 0, _rec_centre = 0, _rec_shift = 0;
+  std::vector<Channel> _channels;
+  bool _superspeed = false, _open = false;
+  std::string _chip;
+  FaultWindow _faults;  // stream restarts in this watch (under _m)
+
+  // bank queue
+  std::mutex _qm;
+  std::condition_variable _qcv;
+  std::deque<Bank> _q;
+  std::vector<std::vector<uint8_t>> _pool;
+  size_t _qcap = 512;  // 100 ms at 40 MS/s
+  std::atomic<uint64_t> _banks{0}, _dropped{0};
+
+  std::thread _dsp;
+  std::atomic<bool> _stop{false};
+
+  // decode thread: picture streams from the front end, one per frame
+  static constexpr size_t kDecodeQueue = 4;
+  std::thread _decoder;
+  std::mutex _dqm;
+  std::condition_variable _dqcv;
+  std::deque<std::vector<uint8_t>> _dq;
+  std::vector<std::vector<uint8_t>> _dpool;
+  std::atomic<uint64_t> _ddropped{0}, _decoded{0};
+  double _dload = 0;  // under _m
+
+  // DSP-thread state
+  uint64_t _epoch_seen = ~0ull;
+  std::unique_ptr<hdz::FrontEnd> _fe;
+  hdz::FrontEnd::FrameFn _on_cells;
+  uint32_t _fe_gen = ~0u;
+  double _fe_shift = 0;
+  std::vector<int16_t> _iq;  // the bank as int16 I, Q (LA value x 16, as .cs16 recordings)
+  // scan
+  size_t _step = 0;
+  int _settle = 0;
+  uint64_t _cap_last_seq = 0;
+  std::vector<int16_t> _cap;
+  double _cap_centre = 0, _cap_shift = 0;
+  std::vector<Channel> _found;  // this scan's sightings
+  double _resume_hz = 0;        // under _m
+  // load and status
+  double _busy_s = 0, _load = 0;
+  int64_t _load_t0_ms = 0;
+  uint64_t _status_ticks = 0;
+  hdz::Status _vstat{};  // under _m
+  float _fps = 0;        // under _m
+  uint64_t _decoded_at_last = 0;
+  int64_t _fps_t0_ms = 0;
+};
+
+int64_t now_ms();
+
+}  // namespace kp
