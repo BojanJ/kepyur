@@ -92,7 +92,7 @@ void print_status(const hdz::Status &s, double speed, FILE *to) {
 int replay(const Args &a) {
   FILE *in = std::fopen(a.rec, "rb");
   if (!in) die("cannot open ", a.rec);
-  if (std::fseek(in, long(a.start * 40e6) * 4, SEEK_SET) != 0) die("cannot seek in ", a.rec);
+  if (a.start > 0 && std::fseek(in,long(a.start * 40e6) * 4, SEEK_SET) != 0) die("cannot seek in ", a.rec);
   FILE *bits = a.bits ? std::fopen(a.bits, "wb") : nullptr;
   if (a.bits && !bits) die("cannot write ", a.bits);
   hdz::FrontEnd fe(a.offset, a.avg);  // --bits: the front end alone

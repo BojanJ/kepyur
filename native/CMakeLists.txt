@@ -42,3 +42,4 @@ add_test(NAME noise COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/te
 add_test(NAME offset COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_frontend.py --offset ${CMAKE_BINARY_DIR}/hdz_replay)
 add_test(NAME stress COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_stress.py ${CMAKE_BINARY_DIR}/hdz_replay)
 add_test(NAME timeline COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_frontend.py --timeline ${CMAKE_BINARY_DIR}/hdz_replay)
+add_test(NAME pipe COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_frontend.py --pipe ${CMAKE_BINARY_DIR}/hdz_replay)

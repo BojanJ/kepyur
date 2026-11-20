@@ -9,6 +9,7 @@
     check_frontend.py --offset HDZ_REPLAY   r1-g12 at a +3 MHz wrong offset: no lock, no frame
     check_frontend.py --timeline HDZ_REPLAY cut30 (VTX off 8.25-17.65 s): --frames keeps 60 frames a second through
                                             the outage by repeating the last good frame (spec, Verification 3)
+    check_frontend.py --pipe HDZ_REPLAY     r1-g12 read from a pipe (as live.sh feeds it): same frames as from the file
 
 A reference frame whose own pilot-phase sequence breaks the 4-symbol cycle (ofdm.pilot_phase misread a symbol,
 which shifts all its later cells by one) is wrong by construction and left out. The spec's bar is 99.9 % of cells
@@ -144,6 +145,17 @@ def chunks(tool):
     return good
 
 
+def pipe(tool):
+    want, _ = frames(tool, "r1-g12", "--seconds", "0.3")
+    cat = subprocess.Popen(["cat", os.path.join(SPIKE, "rec", "r1-g12.cs16")], stdout=subprocess.PIPE)
+    r = subprocess.run([tool, "/dev/stdin", "--frames", "--seconds", "0.3"], stdin=cat.stdout, capture_output=True)
+    cat.stdout.close(), cat.kill(), cat.wait()
+    good = r.returncode == 0 and len(want) > 0 and r.stdout == want
+    print(f"pipe: exit {r.returncode} {r.stderr.decode().strip()} | {len(r.stdout) // (960 * 720 * 4)} frames, "
+          f"{'same' if good else 'DIFFERENT'} as from the file")
+    return good
+
+
 def no_lock(tool, rec, *extra):
     r = subprocess.run([tool, os.path.join(SPIKE, "rec", rec + ".cs16"), *extra], capture_output=True, text=True)
     status = r.stdout.strip()
@@ -163,7 +175,7 @@ def timeline(tool):
 
 
 if __name__ == "__main__":
-    modes = {"--timeline": timeline,"--partial": partial, "--e2e": e2e, "--chunks": chunks, "--noise": lambda t: no_lock(t, "off-r1"),
+    modes = {"--pipe": pipe, "--timeline": timeline, "--partial": partial, "--e2e": e2e, "--chunks": chunks, "--noise": lambda t: no_lock(t, "off-r1"),
              "--offset": lambda t: no_lock(t, "r1-g12", "--offset", "1.0e6")}
     if sys.argv[1] in modes:
         sys.exit(0 if modes[sys.argv[1]](sys.argv[2]) else 1)

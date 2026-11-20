@@ -54,6 +54,11 @@ time of `push` only, against pairs / 40e6).
 hdz_replay spike/rec/r1-g12.cs16 --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 960x720 -framerate 60 -i -
 ```
 
+Live, from the RTL8812BU: `native/tools/live.sh [centre-channel=132] [gain-db=12]`. The recorder
+(`../vtx-spike/build-wsdr/wsdr_probe`) writes into a named pipe, `hdz_replay` reads it and `ffplay` shows the frames;
+nothing goes to disk. Through a pipe, the decoder takes 6.8 s for 8 s of locked signal (17 % headroom). When it stops,
+the script prints the recorder's last line; `stale` > 0 there means samples were lost because the decoder fell behind.
+
 ## Checks (ctest) and their current numbers
 
 | test | what | now |
@@ -68,6 +73,7 @@ hdz_replay spike/rec/r1-g12.cs16 --frames | ffplay -f rawvideo -pixel_format rgb
 | `noise` | `off-r1` (VTX off): no lock, no frame, exit 0 | pass |
 | `offset` | `r1-g12` with `--offset 1.0e6` (3 MHz wrong) | no lock, no frame |
 | `timeline` | `cut30` from 7 s for 13 s (VTX off 8.25–17.65 s): `--frames` gives 60 frames a second through the outage | 779 of 780 |
+| `pipe` | `r1-g12` read from a pipe, as `live.sh` feeds it: the same frames as from the file | same |
 | `stress` | made-up long recordings (`spike/make_stress.py` → `spike/out/stress/`): every frame equals one of the `r1-g12` run | see below |
 
 `frontend`, cells equal outside the notch (`--avg 8`); the bar is 99.9 % or the Python's agreement with itself
