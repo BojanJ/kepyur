@@ -27,6 +27,7 @@ struct Layout {
   int pil[24];
   int comb[112];   // ofdm.COMB: K = 4 mod 8, |K| <= 444, ascending
   uint8_t data[N], scale[N], all_data[N], band[N];
+  float data_f[N], scale_f[N], all_data_f[N];  // the same as 0 / 1 multipliers (the per-symbol loops vectorise)
   int occupied[N], n_occupied = 0, hole[16], n_hole = 0, n_scale = 0, n_data = 0, n_all_data = 0;
   uint8_t g[16];   // 16QAM point -> the four stream bits before the XOR (thumb.stream_bits)
   Layout() {
@@ -42,6 +43,7 @@ struct Layout {
       all_data[j] = DATA_CELL[0][j] & DATA_CELL[1][j] & DATA_CELL[2][j] & DATA_CELL[3][j];
       if (band[j] && !(k >= -8 && k <= 3)) occupied[n_occupied++] = k;
       n_scale += scale[j], n_data += data[j], n_all_data += all_data[j];
+      data_f[j] = data[j], scale_f[j] = scale[j], all_data_f[j] = all_data[j];
       if (k >= -8 && k <= 3 && k != 0) hole[n_hole++] = k;
     }
     for (int q = 0; q < 16; q++) {
@@ -378,24 +380,29 @@ bool FrontEnd::equalize_symbol() {
       for (int j = half ? 514 : 0; j < (half ? N : 513); j++) eq_[j] = -eq_[j];
   }
   float pw = 0;
-  for (int j = 0; j < N; j++) pw += LAY.scale[j] ? std::norm(eq_[j]) : 0.0f;
+  for (int j = 0; j < N; j++) pw += LAY.scale_f[j] * std::norm(eq_[j]);
   pw /= LAY.n_scale;
   pow_avg_ = s == 0 ? pw : pow_avg_ + (pw - pow_avg_) / 64;
   const float sc = float(1 / std::sqrt(pow_avg_));
   // decisions (ofdm.decide), and per symbol: low-amplitude share over ofdm.DATA (frame_starts), inner-point share
   // over the cells every phase carries (picture_symbols), error to the nearest point (the status's evm)
-  int low = 0, inner = 0;
-  float err = 0;
+  // (two loops without branches, the masks as 0 / 1 multipliers, so both vectorise; the error to the nearest level
+  // +-0.447 or +-0.894 is |x| minus the level of |x|, the same square as the signed form)
+  const float *z = reinterpret_cast<const float *>(eq_.data());
+  float lowf = 0, innerf = 0, err = 0;
+  for (int j = 0; j < N; j++) {
+    const float re = z[2 * j] * sc, im = z[2 * j + 1] * sc;
+    lowf += LAY.data_f[j] * float(re * re + im * im < 0.64f);
+    innerf += LAY.all_data_f[j] * float((re > -0.67f) & (re <= 0.67f) & (im > -0.67f) & (im <= 0.67f));  // level 1 or 2
+    const float ar = std::abs(re), ai = std::abs(im);
+    const float er = ar - (ar > 0.67f ? 0.894f : 0.447f), ei = ai - (ai > 0.67f ? 0.894f : 0.447f);
+    err += LAY.all_data_f[j] * (er * er + ei * ei);
+  }
+  const int low = int(lowf + 0.5f), inner = int(innerf + 0.5f);
   uint8_t q[N];
   for (int j = 0; j < N; j++) {
-    const float re = eq_[j].real() * sc, im = eq_[j].imag() * sc;
-    const int li = (re > -0.67f) + (re > 0) + (re > 0.67f), lq = (im > -0.67f) + (im > 0) + (im > 0.67f);
-    q[j] = uint8_t(4 * li + lq);
-    low += LAY.data[j] & (re * re + im * im < 0.64f);
-    const bool a = LAY.all_data[j];
-    inner += a & (li == 1 || li == 2) & (lq == 1 || lq == 2);
-    const float er = re - std::copysign(std::abs(re) > 0.67f ? 0.894f : 0.447f, re), ei = im - std::copysign(std::abs(im) > 0.67f ? 0.894f : 0.447f, im);
-    err += a ? er * er + ei * ei : 0.0f;
+    const float re = z[2 * j] * sc, im = z[2 * j + 1] * sc;
+    q[j] = uint8_t(4 * ((re > -0.67f) + (re > 0) + (re > 0.67f)) + (im > -0.67f) + (im > 0) + (im > 0.67f));
   }
   const int nd = LAY.n_data, na = LAY.n_all_data;
   const bool special = low < 0.1 * nd, picture = inner >= 0.1 * na;
