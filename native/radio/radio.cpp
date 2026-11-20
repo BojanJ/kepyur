@@ -8,11 +8,11 @@
 #include <stdexcept>
 
 #include "blocks.h"
+#include "cores.h"
 #include "log.h"
 #include "receiver.h"
 #include "stream88xx.h"
 
-#include <sched.h>
 #include <sys/resource.h>
 #include <unistd.h>
 
@@ -35,31 +35,6 @@ void boost_thread(const char *what) {
   const int tid = static_cast<int>(gettid());
   const int rc = setpriority(PRIO_PROCESS, tid, -10);
   KP_LOGI("radio: %s thread %d nice -10: %s", what, tid, rc == 0 ? "ok" : "refused");
-}
-
-// Pin this thread to the core with the highest max frequency (the phone's X925): the front end needs it. Best
-// effort: logs what the OS allowed.
-void pin_to_fastest_core(const char *what) {
-  int best = -1;
-  long best_f = -1;
-  for (int c = 0; c < CPU_SETSIZE; c++) {
-    char path[96];
-    std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", c);
-    FILE *f = std::fopen(path, "r");
-    if (!f) continue;
-    long khz = 0;
-    if (std::fscanf(f, "%ld", &khz) == 1 && khz > best_f) best_f = khz, best = c;
-    std::fclose(f);
-  }
-  if (best < 0) {
-    KP_LOGW("radio: %s thread: no cpufreq, not pinned", what);
-    return;
-  }
-  cpu_set_t set;
-  CPU_ZERO(&set);
-  CPU_SET(best, &set);
-  const int rc = sched_setaffinity(0, sizeof set, &set);
-  KP_LOGI("radio: %s thread pinned to cpu%d (%.2f GHz): %s", what, best, best_f / 1e6, rc == 0 ? "ok" : "refused");
 }
 
 // One bank of LA words -> int16 I, Q as wsdr_probe writes .cs16 (the LA value x 16): what the decoder was checked on.
@@ -391,7 +366,8 @@ void Radio::handle_watch(Bank &b) {
 
 void Radio::frontend_loop() {
   boost_thread("front end");
-  pin_to_fastest_core("front end");
+  const int core = fastest_core();  // the X925: the only core with margin for the front end (native/README.md)
+  KP_LOGI("radio: front end thread pinned to cpu%d: %s", core, keep_on_core(core) ? "ok" : "not pinned");
   std::unique_ptr<hdz::FrontEnd> fe;
   uint64_t watch = 0;
   double busy = 0;
@@ -426,6 +402,7 @@ void Radio::frontend_loop() {
     }
     const int64_t t = now_ms();
     if (t - t0 >= 1000) {
+      if (keep_on_core(core)) KP_LOGW("radio: front end thread was moved off cpu%d (Android cpuset change): re-pinned", core);
       std::lock_guard<std::mutex> l(_m);
       if (fe) _vstat = fe->status();
       _fload = busy / ((t - t0) / 1000.0);

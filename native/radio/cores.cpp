@@ -1,0 +1,34 @@
+#include "cores.h"
+
+#include <sched.h>
+
+#include <cstdio>
+
+namespace kp {
+
+int fastest_core() {
+  int best = -1;
+  long best_khz = -1;
+  for (int c = 0; c < CPU_SETSIZE; c++) {
+    char path[96];
+    std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", c);
+    FILE *f = std::fopen(path, "r");
+    if (!f) continue;
+    long khz = 0;
+    if (std::fscanf(f, "%ld", &khz) == 1 && khz > best_khz) best_khz = khz, best = c;
+    std::fclose(f);
+  }
+  return best;
+}
+
+bool keep_on_core(int cpu) {
+  if (cpu < 0) return false;
+  cpu_set_t now;
+  if (sched_getaffinity(0, sizeof now, &now) == 0 && CPU_COUNT(&now) == 1 && CPU_ISSET(cpu, &now)) return false;
+  cpu_set_t want;
+  CPU_ZERO(&want);
+  CPU_SET(cpu, &want);
+  return sched_setaffinity(0, sizeof want, &want) == 0;
+}
+
+}  // namespace kp

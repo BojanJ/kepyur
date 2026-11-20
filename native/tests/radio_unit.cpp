@@ -3,7 +3,10 @@
 #include <cassert>
 #include <cstdio>
 
+#include "cores.h"
 #include "rules.h"
+
+#include <sched.h>
 
 using namespace kp;
 
@@ -84,6 +87,24 @@ static void test_raceband() {
   assert(std::string(kRaceband[7].first) == "R8" && kRaceband[7].second == 5917e6);
 }
 
+// Android resets a thread's affinity when it moves the app between cpusets: keep_on_core puts it back.
+static void test_keep_on_core() {
+  const int c = fastest_core();
+  assert(c >= 0);
+  assert(keep_on_core(c));    // was on all cores: pinned now
+  assert(!keep_on_core(c));   // already there: nothing to do
+  assert(sched_getcpu() == c);
+  cpu_set_t all;
+  CPU_ZERO(&all);
+  for (int i = 0; i < CPU_SETSIZE; i++) CPU_SET(i, &all);
+  assert(sched_setaffinity(0, sizeof all, &all) == 0);  // what Android did to the front-end thread
+  assert(keep_on_core(c));
+  cpu_set_t now;
+  assert(sched_getaffinity(0, sizeof now, &now) == 0);
+  assert(CPU_COUNT(&now) == 1 && CPU_ISSET(c, &now));
+  assert(sched_setaffinity(0, sizeof all, &all) == 0);
+}
+
 int main() {
   test_scan_nothing_ever();
   test_scan_nothing_keeps_watched_channel();
@@ -94,6 +115,7 @@ int main() {
   test_fault_window();
   test_evm_bars();
   test_raceband();
+  test_keep_on_core();
   std::puts("radio_unit: ok");
   return 0;
 }
