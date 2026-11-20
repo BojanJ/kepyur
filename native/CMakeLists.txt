@@ -20,7 +20,8 @@ add_executable(hdz_replay tools/hdz_replay.cpp)
 target_link_libraries(hdz_replay PRIVATE hdz_dsp)
 target_compile_options(hdz_replay PRIVATE -O2 -Wall -Wextra)
 
-# ---- tests ----
+# ---- tests (desktop only) ----
+if(NOT ANDROID)
 enable_testing()
 option(HDZ_SANITIZE "Build hdz_unit (with its own copy of the dsp code) under AddressSanitizer + UBSan" ON)
 add_executable(hdz_unit tests/unit.cpp ${HDZ_DSP_SOURCES})
@@ -43,3 +44,4 @@ add_test(NAME offset COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/t
 add_test(NAME stress COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_stress.py ${CMAKE_BINARY_DIR}/hdz_replay)
 add_test(NAME timeline COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_frontend.py --timeline ${CMAKE_BINARY_DIR}/hdz_replay)
 add_test(NAME pipe COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_frontend.py --pipe ${CMAKE_BINARY_DIR}/hdz_replay)
+endif()
