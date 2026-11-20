@@ -154,6 +154,22 @@ products and the FFT butterflies; fusing the per-symbol passes over the 1024 bin
 into one; parsing the block stream straight from the cells instead of through 88-byte bit arrays; and, outside
 this measure, splitting the stages over two threads (the caller owns threads).
 
+## Phone bench (vivo X200 Pro, 2026-11-20)
+
+`scripts/phone.sh bench` builds `hdz_replay` for arm64 (NDK), pushes it and `r1-g12` to the phone and runs `--bench`
+pinned (`taskset`) to the fastest core and to one of the next fastest. Dimensity 9400: cpu7 X925 3.63 GHz, cpu4–6 X4
+3.3 GHz, cpu0–3 2.4 GHz. Both decode the same 119 frames as the PC (carrier −1 942 601 Hz, clock −10.2 ppm, evm −21.2 dB).
+
+| core | resample | sync + FFT | equalize + demap | block decode | colour | whole | front end | front end without the resampler |
+|---|---|---|---|---|---|---|---|---|
+| cpu7 (X925) | 0.420 s | 0.643 | 0.670 | 0.380 | 0.190 | 0.9 × | 1.15 × | **1.52 ×** |
+| cpu4 (X4) | 0.788 | 1.172 | 0.868 | 0.389 | 0.348 | 0.6 × | 0.71 × | 0.98 × |
+
+No core runs the whole decoder in real time, so the app's radio splits it over three threads: the resampler (DSP
+thread, 2.5 × on an X4), the rest of the front end (its own thread, pinned to the fastest core: 1.52 ×) and block
+decode + colour (2.7 × on an X4). The front end on an X4 would not keep up; speed work on it (NEON) is the next
+step if the phone does not give that thread the X925.
+
 ## How the front end works
 
 - `Resampler`: mix the carrier to 0 Hz, 40 → 27 MS/s with a 27-phase polyphase FIR (48 taps per phase, Kaiser,
