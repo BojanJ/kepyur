@@ -8,8 +8,8 @@ REC = os.path.join(ROOT, 'spike', 'rec')
 FRAME = 960 * 720 * 4
 
 
-def run(sim, rec, args, seconds):
-    env = dict(os.environ, HDZ_SIM_FILE=os.path.join(REC, rec), HDZ_SIM_CENTRE='5660e6')
+def run(sim, rec, args, seconds, **more_env):
+    env = dict(os.environ, HDZ_SIM_FILE=os.path.join(REC, rec), HDZ_SIM_CENTRE='5660e6', **more_env)
     p = subprocess.Popen([sim] + args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     out = bytearray()
     t_first = t_last = None  # when the first and the last whole frame had arrived (start-up time does not count)
@@ -46,8 +46,9 @@ def main():
     check(st['mode'] == 'watch' and st['watch_hz'] == 5658e6, 'and watches it', st)
     v = st['video']
     check(v['locked'] and v['fps'] >= 50, 'locked, %.0f fps' % v['fps'], st)
-    check(st.get('fe_dropped') == 0 and st['decode_dropped'] == 0 and st['dropped'] == 0,
-          'nothing dropped (front end %s, decode %d, usb %d)' % (st.get('fe_dropped'), st['decode_dropped'], st['dropped']), st)
+    check(st.get('fe_dropped') == 0 and st.get('eq_dropped') == 0 and st['decode_dropped'] == 0 and st['dropped'] == 0,
+          'nothing dropped (front end %s, equalizer %s, decode %d, usb %d)'
+          % (st.get('fe_dropped'), st.get('eq_dropped'), st['decode_dropped'], st['dropped']), st)
 
     st, _, _ = run(sim, 'off-r1.cs16', ['--scan'], 6)
     check(st['channels'] == [] and st['mode'] == 'idle', 'off-r1 (VTX off) scan: nothing listed, idle', st)
@@ -55,6 +56,13 @@ def main():
     st, out, rate = run(sim, 'r1-g12.cs16', ['--watch', '5658', '--frames'], 6)
     check(len(out) % FRAME == 0 and len(out) // FRAME >= 100 and rate >= 50,
           'watch R1: %d whole frames, %.1f a second once they come' % (len(out) // FRAME, rate), st)
+
+    # the stream jams 3 s in (as on a Quest 3S): the radio reopens the adapter at the first failed restart
+    st, out, _ = run(sim, 'r1-g12.cs16', ['--watch', '5658', '--frames'], 10, HDZ_SIM_JAM_S='3')
+    v = st['video']
+    check(st['reopens'] == 1 and st['rx_state'] == 'streaming' and v['locked'] and v['fps'] >= 50,
+          'jam at 3 s: 1 reopen (%s), streaming and locked again, %.0f fps, %d frames'
+          % (st['reopens'], v['fps'], len(out) // FRAME), st)
 
 
 if __name__ == '__main__':

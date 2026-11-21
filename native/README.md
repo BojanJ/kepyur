@@ -67,7 +67,7 @@ the script prints the recorder's last line; `stale` > 0 there means samples were
 
 | test | what | now |
 |---|---|---|
-| `unit` | sizes; `Decoder` not copyable or movable (its callback points at itself); block parse on 100 000 random inputs and all ones, `decode_frame` on random / empty / short streams (under ASan + UBSan); resampler tones and chunking; the rotation table against sin / cos; FFT; no allocation in `Decoder::push` | pass |
+| `unit` | sizes; `Decoder` not copyable or movable (its callback points at itself); block parse on 100 000 random inputs and all ones, `decode_frame` on random / empty / short streams (under ASan + UBSan); resampler tones and chunking; the rotation table against sin / cos; FFT; no allocation in `Decoder::push`; the resampler apart (`push_resampled`) and the front end's two halves apart (`push_sync` + `equalize`) give the same picture streams, frame counts and evm as `push` | pass |
 | `blocks_coef` | coefficients of frame 0 equal the Python's, byte for byte, five recordings | identical |
 | `blocks_rgb` | pictures of frames 0–2 within ±1 per channel of `thumb.rgb` | max diff 1, ≤ 0.003 % of pixels differ |
 | `frontend` | picture stream against the Python's, frames both find, carriers 64–80 (the adapter's notch) counted apart; held to the numbers below (mean within 0.05 points, every frame within 0.5 points of the worst, every clean reference frame found, no more frames than the length allows) | see below |
@@ -81,7 +81,7 @@ the script prints the recorder's last line; `stale` > 0 there means samples were
 | `stress` | made-up long recordings (`spike/make_stress.py` → `spike/out/stress/`): every frame equals one of the `r1-g12` run | see below |
 | `overload` | the front end falling behind (`hdz_overload`: `loop` resampled in banks, from 2 s to 4 s only random runs of them, as the radio's full queue passes on): a picture within 1 s of the drops ending, six seeds. Before the no-picture watchdog (locked 0.5 s without a picture → unlock) seed 4 stayed locked at evm −8 dB with no picture, as the phone did for 20 s | 0.03 s, every seed |
 | `radio_unit` | the radio's rules (`radio/rules.cpp`): scan list merge, what is watched after a scan (a scan that finds nothing keeps the channel being watched), stream restarts → `usb_unstable`, EVM → bars | pass |
-| `sim` | `hdz_sim` (the radio against a recording played as a tunable adapter, real time): `r1-g12` scan lists R1 only and watches it, locked, ≥ 50 fps, nothing dropped; `off-r1` scan lists nothing and idles; a watch gives whole 960 × 720 frames | R1, 56–58 fps |
+| `sim` | `hdz_sim` (the radio against a recording played as a tunable adapter, real time): `r1-g12` scan lists R1 only and watches it, locked, ≥ 50 fps, nothing dropped; `off-r1` scan lists nothing and idles; a watch gives whole 960 × 720 frames; a stream that jams 3 s in (`HDZ_SIM_JAM_S`) is reopened once and locks again | R1, 56–58 fps |
 
 `frontend`, cells equal outside the notch (`--avg 8`); the bar is 99.9 % or the Python's agreement with itself
 where that is lower (`tests/python_self.py`: the same frames decoded from chunks shifted by 0.13 s):
@@ -183,9 +183,12 @@ hdz_live --scan --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 960
 The app's radio on the desktop (the adapter on this PC): scan R1–R8 (tune each carrier, 30 ms of samples, a fresh
 front end: listed if it locks), then watch. Status JSON on stderr once a second. Always 40 MS/s; the gain follows the
 signal during a watch unless `--gain DB` fixes it (below).
-Watching runs on three threads: the DSP thread unpacks banks (int16 = LA × 16, as `.cs16`) and resamples, the
-front-end thread (pinned to the core with the highest max frequency) makes each frame's picture stream, the decode
-thread turns it into RGBX. Each queue drops its oldest entry when full (`fe_dropped`, `decode_dropped`), never waits.
+Watching runs on four threads: the DSP thread unpacks banks (int16 = LA × 16, as `.cs16`) and resamples, the
+front-end thread (pinned to the core with the highest max frequency) finds and corrects each symbol
+(`FrontEnd::push_sync`), the equalizer thread makes each frame's picture stream from the symbols
+(`FrontEnd::equalize`), the decode thread turns it into RGBX. Each queue drops its oldest entry when full
+(`fe_dropped`, `eq_dropped`, `decode_dropped`), never waits; after a dropped batch of symbols the equalizer gives
+up the frame in progress and waits for the next frame start.
 
 `spike/rec/radio-r1.cs16` (2026-11-20, VTX on R1 at about 3 m, recorded by `hdz_live --watch 5658 --record 2`, i.e.
 through kepyur's wifi-sdr branch, not `wsdr_probe`): `hdz_replay --offset -2e6` gives 119 frames, dropped 0, evm
@@ -291,6 +294,46 @@ moved the front-end thread off cpu7 about 3 times a second (880 re-pins); fps 21
 ~34 000 blocks. Then the moves stopped: 10 minutes of steady 59–60 fps at 1.5 GHz, front end ~82 % busy, nothing
 dropped. Stream restarts about 2 a minute throughout. What limits the phone is where the front end runs more than
 its speed.
+
+## Quest 3S (2026-11-20, R1)
+
+Six cores: cpu2–5 up to 2.36 GHz, cpu0–1 up to 2.05 GHz. About 45 s after the app starts (when the launch boost
+ends) Horizon OS caps cpu2–5 at **1.65 GHz** for a 2D app (CPU level 3 in the compositor's `VrApi` log line;
+thermal status 0, SoC 30 °C, so not heat). `adb shell setprop debug.oculus.cpuLevel 5` lifts the cap to 2.05 GHz
+until the next reboot. At 1.65 GHz the front end, then one thread, needed a whole core, which is why the equalizer
+now has its own thread. Thread loads from the app's status line (`logs/20261120-155400-quest3s/`):
+
+| cpu2–5 clock | build | resample | front end | equalize | decode | picture |
+|---|---|---|---|---|---|---|
+| 2.36 GHz (first 45 s) | one front-end thread | 44 % | 61–67 % | | 57 % | 60 fps |
+| 1.65 GHz | one front-end thread | 58–62 % | **92–100 %** | | 85 % | fps 0–60, ~45 000 blocks dropped in 2.5 min |
+| 2.05 GHz (level 5) | one front-end thread | 47–49 % | 71–76 % | | 65 % | 60 fps |
+| 2.36 GHz (first 45 s) | equalizer apart | 44 % | 37–42 % | 24–26 % | 57–60 % | 60 fps |
+| 1.65 GHz | equalizer apart | 60–62 % | **62–65 %** | 35–36 % | 82–88 % | 60 fps, nothing dropped (35 s: see below) |
+
+Block decode + colour at 82–88 % is now the fullest thread at 1.65 GHz. `scripts/phone.sh bench` there (the clock
+during the run was not recorded): cpu2 resample 0.771 s, sync + FFT 0.475, equalize 0.488, block decode 0.794,
+colour 0.393; cpu0 0.952 / 0.600 / 0.605 / 0.978 / 0.475.
+
+**Open: the stream stops.** Four times in 25 minutes (after 3 min, 5 min, 55 s and 47 s of watching, with either
+build and at either clock) the receiver gave up after restarts that got no first packet (`no packet within timeout
+(bank 0 part 0)`, the chip's program running, 0 banks shipped). The one time the first fault was logged, the
+adapter's packets had stopped mid-stream (`bank 211443 part 3`) and four restarts in a row failed. The app shows a
+frozen picture until it is restarted; starting it again has worked every time. Once before these the adapter left
+the bus (`bulk-IN status 5`). Not understood.
+
+The same fault is in wifi-sdr's notes as the C2H wedge (`third_party/wifi-sdr/FINDINGS.md`: the 0x294 send bit
+stays set, only a fresh bring-up recovers, and it depends on the USB 3 host controller): `r294 01016068` in the
+fault text is bank 0's first send request, still pending. On this PC (xHCI `1022:15b7`, T4U `2357:0115`; the Quest
+had a `2357:0138` adapter) `hdz_live --watch 5658` ran 15 minutes right after: 4 414 517 banks, 0 faults, 0
+restarts, 54 220 frames, one second under 55 fps (`logs/20261120-164500-pc-15min/`). The owner saw the `0115`
+adapter jam on the Quest too, and used the same USB-C dongle on both: the trigger is the Quest's USB 3 port.
+
+**Recovery (not yet run on the Quest):** the radio reopens the adapter (`Radio::reopen`, a fresh bring-up with the
+same frequency and gain) as soon as a restart fails, i.e. a second stream fault with no bank since the first, or
+when the receiver gives up; status `reopens`. Three reopens in a row without a bank and it stops as before. From
+the Quest's logs that should be about 0.6 s to notice plus 1.6 s of bring-up without a picture per jam. `hdz_sim`
+with `HDZ_SIM_JAM_S=3` plays a jam (ctest `sim`).
 
 ## How the front end works
 

@@ -202,6 +202,23 @@ void push_resampled(const char *rec) {
   }
   std::printf("push_resampled: %zu frames, %zu via push\n", b.size(), a.size());
   assert(a.size() >= 25 && a == b);
+  // and its two halves apart (two threads in the radio): push_sync's symbols through equalize, the same again
+  std::vector<std::vector<uint8_t>> c;
+  hdz::FrontEnd fc(OFFSET);
+  const hdz::FrontEnd::FrameFn to_c = [&](const uint8_t *p, size_t n) { c.emplace_back(p, p + n); };
+  hdz::Resampler rc(OFFSET);
+  std::vector<hdz::EqIn> syms;
+  size_t n_syms = 0;
+  for (size_t at = 0; at < PAIRS; at += CHUNK) {
+    const size_t n = rc.process(&iq[2 * at], std::min(CHUNK, PAIRS - at), y.data());
+    syms.clear();
+    fc.push_sync(y.data(), n, syms);
+    for (const auto &in : syms) fc.equalize(in, to_c);
+    n_syms += syms.size();
+  }
+  const hdz::Status sb = fb.status(), sc = fc.status();
+  std::printf("push_sync: %zu frames from %zu symbols\n", c.size(), n_syms);
+  assert(c == b && sc.frames == sb.frames && sc.dropped == sb.dropped && sc.evm_db == sb.evm_db);
 }
 
 }  // namespace

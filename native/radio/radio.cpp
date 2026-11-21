@@ -100,30 +100,65 @@ void Radio::open(int fd) {
     _mode_epoch++;
     _req_hz = s.freq;
   }
+  _fd = fd;
+  _reopens = 0;
   _banks = 0;
   _dropped = 0;
   _ddropped = 0;
   _fdropped = 0;
+  _edropped = 0;
   _stop = false;
   _rx = std::move(rx);
   _dsp = std::thread([this] { dsp_loop(); });
   _frontend = std::thread([this] { frontend_loop(); });
+  _equalizer = std::thread([this] { equalize_loop(); });
   _decoder = std::thread([this] { decode_loop(); });
+  start_stream();
+}
+
+void Radio::start_stream() {
   _rx->start([this](const uint8_t *b, size_t n, const wsdr::BankMeta &m) {
     on_bank(b, n, m.seq, m.gen, m.fs, m.centre_hz, m.shift_hz);
   });
 }
 
+// On some USB 3 hosts (a Quest 3S; wifi-sdr FINDINGS, the C2H wedge) the chip's send path jams and no stream
+// restart gets a packet out of it again: only a fresh bring-up does (about 1.6 s on the Quest).
+bool Radio::reopen() {
+  std::lock_guard<std::mutex> l(_rxm);
+  if (_stop) return false;
+  const auto t0 = now_ms();
+  try {
+    _rx->open(wsdr::kPid8812bu, _rx->settings(), -1, {}, _fd);
+    start_stream();
+  } catch (const std::exception &e) {
+    KP_LOGE("radio: reopen failed: %s", e.what());
+    return false;
+  }
+  _reopens++;
+  KP_LOGI("radio: adapter reopened in %lld ms", (long long)(now_ms() - t0));
+  return true;
+}
+
 void Radio::close() {
   _stop = true;
   _qcv.notify_all();
-  if (_rx) _rx->stop();
+  if (_rx) {
+    std::lock_guard<std::mutex> l(_rxm);
+    _rx->stop();
+  }
   if (_dsp.joinable()) _dsp.join();
   _fqcv.notify_all();
   if (_frontend.joinable()) _frontend.join();
   {
     std::lock_guard<std::mutex> l(_fqm);
     _fq.clear();
+  }
+  _eqcv.notify_all();
+  if (_equalizer.joinable()) _equalizer.join();
+  {
+    std::lock_guard<std::mutex> l(_eqm);
+    _eq.clear();
   }
   _dqcv.notify_all();
   if (_decoder.joinable()) _decoder.join();
@@ -233,19 +268,43 @@ void Radio::dsp_loop() {
   boost_thread("dsp");
   Bank b;
   _load_t0_ms = now_ms();
+  uint64_t faults = 0, fault_banks = ~0ull, reopen_banks = ~0ull;
+  int reopens_in_a_row = 0;
+  // every stream fault's reason, as it happens (after a run of failed restarts only the last one is left).
+  // True when this fault is a restart that failed: no bank since the fault before.
+  const auto note_faults = [&](const wsdr::RxStatus &rs) {
+    if (rs.restarts == faults) return false;
+    const bool failed = _banks == fault_banks;
+    faults = rs.restarts;
+    fault_banks = _banks;
+    KP_LOGW("radio: stream fault %llu: %s", (unsigned long long)faults, rs.last_fault.c_str());
+    return failed;
+  };
   while (!_stop) {
+    bool idle;
     {
       std::unique_lock<std::mutex> l(_qm);
       _qcv.wait_for(l, std::chrono::milliseconds(200), [&] { return !_q.empty() || _stop; });
-      if (_q.empty()) {
-        if (_rx && !_rx->status().running) {
-          KP_LOGE("radio: receiver stopped: %s", _rx->status().error.c_str());
-          break;
-        }
-        continue;
+      idle = _q.empty();
+      if (!idle) {
+        b = std::move(_q.front());
+        _q.pop_front();
       }
-      b = std::move(_q.front());
-      _q.pop_front();
+    }
+    if (idle) {
+      if (_stop) break;
+      const wsdr::RxStatus rs = _rx->status();
+      if (!note_faults(rs) && rs.running) continue;
+      // a restart got nothing, or the receiver gave up: the jam above (or the adapter is gone, and reopen fails)
+      reopens_in_a_row = _banks == reopen_banks ? reopens_in_a_row + 1 : 1;
+      KP_LOGW("radio: stream jammed (%s): reopening the adapter", rs.last_fault.c_str());
+      if (reopens_in_a_row > 3 || !reopen()) {
+        KP_LOGE("radio: receiver stopped: %s", rs.last_fault.c_str());
+        break;
+      }
+      faults = 0, fault_banks = ~0ull, reopen_banks = _banks;
+      _rs_gen = ~0u;  // the watch takes the new stream as a restart
+      continue;
     }
     const auto t0 = std::chrono::steady_clock::now();
     Mode mode;
@@ -268,6 +327,11 @@ void Radio::dsp_loop() {
         std::lock_guard<std::mutex> l(_fqm);
         for (auto &f : _fq) _fpool.push_back(std::move(f.y));
         _fq.clear();
+      }
+      {
+        std::lock_guard<std::mutex> l(_eqm);
+        for (auto &e : _eq) _epool.push_back(std::move(e.syms));
+        _eq.clear();
       }
       {
         std::lock_guard<std::mutex> l(_dqm);
@@ -305,17 +369,20 @@ void Radio::dsp_loop() {
     _busy_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     const int64_t t = now_ms();
     if (t - _load_t0_ms >= 1000) {
+      note_faults(_rx->status());
       std::lock_guard<std::mutex> l(_m);
       _load = _busy_s / ((t - _load_t0_ms) / 1000.0);
       _busy_s = 0;
       _load_t0_ms = t;
       if (++_status_ticks % 5 == 0 && _mode == Mode::Watch)
-        KP_LOGI("status: watch %.1f MHz, cpu resample %.0f%% front end %.0f%% decode %.0f%%, dropped usb %llu "
-                "front end %llu decode %llu, restarts %llu, re-pins %llu, %s carrier %.0f Hz clock %.1f ppm evm %.1f dB, "
-                "frames %llu dropped %llu, fps %.0f, gain %.0f dB level %.0f",
-                _watch_hz / 1e6, _load * 100, _fload * 100, _dload * 100, (unsigned long long)_dropped.load(),
-                (unsigned long long)_fdropped.load(), (unsigned long long)_ddropped.load(),
-                (unsigned long long)(_rx ? _rx->status().restarts : 0), (unsigned long long)_repins.load(),
+        KP_LOGI("status: watch %.1f MHz, cpu resample %.0f%% front end %.0f%% equalize %.0f%% decode %.0f%%, dropped "
+                "usb %llu front end %llu equalize %llu decode %llu, restarts %llu, reopens %llu, re-pins %llu, %s carrier %.0f Hz "
+                "clock %.1f ppm evm %.1f dB, frames %llu dropped %llu, fps %.0f, gain %.0f dB level %.0f",
+                _watch_hz / 1e6, _load * 100, _fload * 100, _eload * 100, _dload * 100,
+                (unsigned long long)_dropped.load(), (unsigned long long)_fdropped.load(),
+                (unsigned long long)_edropped.load(), (unsigned long long)_ddropped.load(),
+                (unsigned long long)(_rx ? _rx->status().restarts : 0), (unsigned long long)_reopens.load(),
+                (unsigned long long)_repins.load(),
                 _vstat.locked ? "locked" : "searching", _vstat.carrier_hz, _vstat.clock_ppm, _vstat.evm_db,
                 (unsigned long long)_vstat.frames, (unsigned long long)_vstat.dropped, _fps, _gain_now, _level_rms);
     }
@@ -403,7 +470,7 @@ void Radio::frontend_loop() {
   boost_thread("front end");
   const int core = fastest_core();  // the X925: the only core with margin for the front end (native/README.md)
   KP_LOGI("radio: front end thread pinned to cpu%d: %s", core, keep_on_core(core) ? "ok" : "not pinned");
-  std::unique_ptr<hdz::FrontEnd> fe;
+  std::shared_ptr<hdz::FrontEnd> fe;  // shared with the batches the equalizer thread still holds
   uint64_t watch = 0;
   double busy = 0;
   int64_t t0 = now_ms(), t_pin = t0;
@@ -427,11 +494,35 @@ void Radio::frontend_loop() {
     if (have) {
       const auto ta = std::chrono::steady_clock::now();
       if (!fe || blk.watch != watch) {
-        fe = std::make_unique<hdz::FrontEnd>(blk.shift);
+        fe = std::make_shared<hdz::FrontEnd>(blk.shift);
         watch = blk.watch;
       }
-      fe->push_resampled(blk.y.data(), blk.y.size(), _on_cells);
+      std::vector<hdz::EqIn> syms;
+      {
+        std::lock_guard<std::mutex> l(_eqm);
+        if (!_epool.empty()) {
+          syms = std::move(_epool.back());
+          _epool.pop_back();
+        }
+      }
+      syms.clear();
+      fe->push_sync(blk.y.data(), blk.y.size(), syms);
       busy += std::chrono::duration<double>(std::chrono::steady_clock::now() - ta).count();
+      {
+        std::lock_guard<std::mutex> l(_eqm);
+        if (syms.empty()) {
+          _epool.push_back(std::move(syms));
+        } else {
+          if (_eq.size() >= kEqQueue) {  // the equalizer is behind: drop the oldest batch, never wait
+            _epool.push_back(std::move(_eq.front().syms));
+            _eq.pop_front();
+            _edropped++;
+            _eq.front().gap = true;  // the batch after the drop
+          }
+          _eq.push_back(EBatch{fe, std::move(syms), false});
+        }
+      }
+      _eqcv.notify_one();
       std::lock_guard<std::mutex> l(_fqm);
       if (_fpool.size() < kFrontEndQueue) _fpool.push_back(std::move(blk.y));
     }
@@ -444,6 +535,43 @@ void Radio::frontend_loop() {
       std::lock_guard<std::mutex> l(_m);
       if (fe) _vstat = fe->status();
       _fload = busy / ((t - t0) / 1000.0);
+      busy = 0;
+      t0 = t;
+    }
+  }
+}
+
+void Radio::equalize_loop() {
+  boost_thread("equalizer");
+  double busy = 0;
+  int64_t t0 = now_ms();
+  while (!_stop) {
+    EBatch b;
+    {
+      std::unique_lock<std::mutex> l(_eqm);
+      _eqcv.wait_for(l, std::chrono::milliseconds(200), [&] { return !_eq.empty() || _stop; });
+      if (!_eq.empty()) {
+        b = std::move(_eq.front());
+        _eq.pop_front();
+      }
+    }
+    if (b.fe) {
+      const auto ta = std::chrono::steady_clock::now();
+      if (b.gap) {  // symbols are missing: as an unlock, the frame in progress is dropped and the next start awaited
+        hdz::EqIn lost;
+        lost.kind = hdz::EqIn::Unlock;
+        b.fe->equalize(lost, _on_cells);
+      }
+      for (const auto &in : b.syms) b.fe->equalize(in, _on_cells);
+      busy += std::chrono::duration<double>(std::chrono::steady_clock::now() - ta).count();
+      b.fe.reset();
+      std::lock_guard<std::mutex> l(_eqm);
+      if (_epool.size() < kEqQueue) _epool.push_back(std::move(b.syms));
+    }
+    const int64_t t = now_ms();
+    if (t - t0 >= 1000) {
+      std::lock_guard<std::mutex> l(_m);
+      _eload = busy / ((t - t0) / 1000.0);
       busy = 0;
       t0 = t;
     }
@@ -626,10 +754,10 @@ std::string Radio::status_json() {
     << ",\"rx_error\":" << jstr(rs.error) << ",\"last_fault\":" << jstr(rs.last_fault)
     << ",\"mode\":\"" << modes[static_cast<int>(_mode)] << "\",\"freq_hz\":" << _req_hz
     << ",\"watch_hz\":" << _watch_hz << ",\"fs\":" << rs.fs << ",\"banks\":" << _banks.load()
-    << ",\"dropped\":" << _dropped.load() << ",\"fe_dropped\":" << _fdropped.load() << ",\"repins\":" << _repins.load()
+    << ",\"dropped\":" << _dropped.load() << ",\"fe_dropped\":" << _fdropped.load() << ",\"eq_dropped\":" << _edropped.load() << ",\"repins\":" << _repins.load()
     << ",\"decode_dropped\":" << _ddropped.load()
-    << ",\"restarts\":" << rs.restarts << ",\"usb_unstable\":" << (_faults.unstable(t) ? "true" : "false")
-    << ",\"dsp_load\":" << _load << ",\"fe_load\":" << _fload << ",\"decode_load\":" << _dload
+    << ",\"restarts\":" << rs.restarts << ",\"reopens\":" << _reopens.load() << ",\"usb_unstable\":" << (_faults.unstable(t) ? "true" : "false")
+    << ",\"dsp_load\":" << _load << ",\"fe_load\":" << _fload << ",\"eq_load\":" << _eload << ",\"decode_load\":" << _dload
     << ",\"gain_db\":" << _gain_now << ",\"gain_auto\":" << (_gain_db >= kGainAuto ? "true" : "false")
     << ",\"level\":" << _level_rms;
   if (_mode == Mode::Scan) o << ",\"scan_step\":" << _step << ",\"scan_steps\":" << kRaceband.size();

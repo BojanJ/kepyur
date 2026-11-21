@@ -1,6 +1,7 @@
 // Front end: 40 MS/s IQ samples -> the picture stream of each video frame. Streaming port of spike/ofdm.py and
 // thumb.picture_symbols / stream_bits.
 #pragma once
+#include <atomic>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
@@ -24,6 +25,18 @@ struct Profile {
   double resample = 0, sync_fft = 0, equalize = 0, blocks = 0, colour = 0;
 };
 
+// One symbol as the equalizer takes it (FrontEnd::push_sync -> FrontEnd::equalize): the band, the scattered pilots'
+// sums over the channel window around it, the pilot phase. Or a lock / unlock, in order with the symbols.
+struct EqIn {
+  enum Kind : uint8_t { Symbol, Lock, Unlock };
+  static constexpr int NB = 889, NC = 112;  // carriers -444 .. 444, comb carriers
+  Kind kind;
+  uint8_t ph;
+  float h2r[NC], h2i[NC], cnt[NC];
+  std::complex<float> band[NB];
+  EqIn() {}  // nothing zeroed: 8.5 kB, 25 600 a second
+};
+
 class FrontEnd {
  public:
   using FrameFn = std::function<void(const uint8_t *cells, size_t n_cells)>;
@@ -36,6 +49,11 @@ class FrontEnd {
   // The same after the resampler: 27 MS/s samples with the carrier at 0 Hz, as Resampler::process writes them (so
   // the resampler can run on another thread). A front end fed only this way never uses its own resampler.
   void push_resampled(const std::complex<float> *y, size_t n, const FrameFn &on_frame);
+  // push_resampled's two halves, for two threads: push_sync does everything up to the channel window and appends
+  // each symbol to `out` instead of equalizing it; equalize takes them in the same order (on one other thread) and
+  // gives the frames. A front end fed by push_sync is only ever fed that way; status() belongs to push_sync's thread.
+  void push_sync(const std::complex<float> *y, size_t n, std::vector<EqIn> &out);
+  void equalize(const EqIn &in, const FrameFn &on_frame);
   Status status() const;
   const Profile &profile() const { return prof_; }
 
@@ -46,7 +64,10 @@ class FrontEnd {
   void track(const FrameFn &on_frame);
   double fft_symbol(double start);
   void equalize_out(const FrameFn &on_frame);
-  bool equalize_symbol();  // true when it completed a frame
+  // true when it completed a frame
+  bool equalize_symbol(const cf *band, int ph, const float *h2r, const float *h2i, const float *cnt);
+  void eq_event(EqIn::Kind k);  // sync side: a lock or an unlock, to the equalizer in order with the symbols
+  void eq_apply(EqIn::Kind k);
   void unlock();
   cf at(uint64_t a) const { return ring_[a & (RING - 1)]; }
 
@@ -87,10 +108,14 @@ class FrontEnd {
   std::vector<double> pow_bins_;
   double pow_avg_ = 0;           // mean data power after the channel, running
 
+  uint64_t last_frame_sym_ = 0;  // symbol that completed the last frame the sync side saw counted (or 0 at lock)
+  uint64_t seen_frames_ = 0;     // frames_ then
+  std::vector<EqIn> *eq_out_ = nullptr;  // push_sync: where the symbols go
+
+  // the equalizer's side from here on (under push_sync, equalize's thread), with eq_ and pow_avg_ above
   // frames
   int special_run_ = 0;
-  uint64_t sym_out_ = 0;         // index of the next symbol equalize_out handles
-  uint64_t last_frame_sym_ = 0;  // symbol that completed the last frame (or 0 at lock)
+  uint64_t sym_out_ = 0;         // index of the next symbol equalize_symbol handles
   bool in_frame_ = false;
   uint64_t frame_start_ = 0;
   uint64_t last_start_ = 0;
@@ -100,9 +125,8 @@ class FrontEnd {
 
   // status
   Profile prof_;
-  uint64_t frames_ = 0, dropped_ = 0;
-  double evm_acc_ = 0;
-  bool have_evm_ = false;
+  std::atomic<uint64_t> frames_{0}, dropped_{0};  // atomic: the equalizer writes, the sync side reads
+  std::atomic<double> evm_acc_{-1};               // < 0: none yet
 };
 
 }  // namespace hdz

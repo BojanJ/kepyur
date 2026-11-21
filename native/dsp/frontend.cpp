@@ -19,8 +19,10 @@ constexpr int ACQ_SYMS = 200;             // symbols cp_start averages (ofdm.sym
 constexpr int SEARCH_SYMS = 64;           // symbols whose power lines the band up with the mask
 constexpr double KP = 0.1, KI = 0.0025, KF = 0.02;  // timing (proportional, integral) and carrier loop gains
 
-int carrier(int j) { return j - 513; }  // ofdm.K
-int bin(int k) { return k + 513; }
+constexpr int carrier(int j) { return j - 513; }  // ofdm.K
+constexpr int bin(int k) { return k + 513; }
+constexpr int B0 = bin(-444);  // the band's first bin
+static_assert(bin(444) + 1 - B0 == EqIn::NB);
 
 // Carrier sets of ofdm.py, as bin lists / masks in ofdm.K order.
 struct Layout {
@@ -133,6 +135,13 @@ void FrontEnd::push_resampled(const cf *y, size_t n, const FrameFn &on_frame) {
   }
 }
 
+void FrontEnd::push_sync(const cf *y, size_t n, std::vector<EqIn> &out) {
+  static const FrameFn none = [](const uint8_t *, size_t) {};
+  eq_out_ = &out;
+  push_resampled(y, n, none);
+  eq_out_ = nullptr;
+}
+
 void FrontEnd::run(const FrameFn &on_frame) {
   for (;;) {
     if (!locked_ && !acquire()) return;
@@ -202,17 +211,27 @@ bool FrontEnd::acquire() {
   have_ref_ = false;
   std::fill(ph_votes_, ph_votes_ + 4, 0.0f);
   bad_ = 0;
-  sym_in_ = sym_out_ = last_frame_sym_ = 0;
+  sym_in_ = last_frame_sym_ = 0;
+  seen_frames_ = frames_;
   std::fill(h2_sum_.begin(), h2_sum_.end(), 0.0);
   std::fill(h2_cnt_.begin(), h2_cnt_.end(), 0);
-  special_run_ = 0;
-  in_frame_ = false;
+  eq_event(EqIn::Lock);
   return true;
 }
 
+void FrontEnd::eq_event(EqIn::Kind k) {
+  if (eq_out_) eq_out_->emplace_back().kind = k;
+  else eq_apply(k);
+}
+
+void FrontEnd::eq_apply(EqIn::Kind k) {
+  if (k == EqIn::Unlock && in_frame_) dropped_++;
+  in_frame_ = false, special_run_ = 0;
+  if (k == EqIn::Lock) sym_out_ = 0;
+}
+
 void FrontEnd::unlock() {
-  if (in_frame_) dropped_++;
-  in_frame_ = false;
+  eq_event(EqIn::Unlock);
   locked_ = false;
   acq_from_ = uint64_t(std::max(0.0, sym_t_));
 }
@@ -336,34 +355,55 @@ void FrontEnd::track(const FrameFn &on_frame) {
     sym_in_++;
     prof_.sync_fft += now() - t0;
     // the window holds symbols sym_in_ - avg_ .. sym_in_ - 1: equalize the one at its centre
-    if (sym_in_ >= uint64_t(avg_ / 2)) equalize_out(on_frame);
+    uint64_t out = 0;  // symbols given to the equalizer since lock
+    if (sym_in_ >= uint64_t(avg_ / 2)) equalize_out(on_frame), out = sym_in_ - avg_ / 2 + 1;
     // locked but no picture for 0.5 s: a lock taken across gaps in the samples can settle with the window off the
     // symbols while the continual pilots (the same every symbol) still look coherent; start over
-    if (sym_out_ > last_frame_sym_ + NO_FRAME) {
+    // (by the frame count, which the equalizer may bump from another thread, a queue's length late)
+    if (const uint64_t f = frames_; f != seen_frames_) seen_frames_ = f, last_frame_sym_ = out ? out - 1 : 0;
+    if (out > last_frame_sym_ + NO_FRAME) {
       unlock();
       return;
     }
   }
 }
 
+// The symbol at the window's centre, to the equalizer: here, or under push_sync a copy for its thread.
 void FrontEnd::equalize_out(const FrameFn &on_frame) {
+  const uint64_t s = sym_in_ - avg_ / 2;
+  const cf *band = &win_[size_t(s % avg_) * N + B0];
+  const int ph = win_ph_[s % avg_];
+  float h2[3][EqIn::NC];
+  EqIn *in = eq_out_ ? &eq_out_->emplace_back() : nullptr;
+  float *h2r = in ? in->h2r : h2[0], *h2i = in ? in->h2i : h2[1], *cnt = in ? in->cnt : h2[2];
+  for (int n = 0; n < 112; n++) h2r[n] = float(h2_sum_[n].real()), h2i[n] = float(h2_sum_[n].imag()), cnt[n] = float(h2_cnt_[n]);
+  if (in) {
+    in->kind = EqIn::Symbol, in->ph = uint8_t(ph);
+    std::memcpy(static_cast<void *>(in->band), band, sizeof in->band);
+    return;
+  }
   const double t0 = now();
-  const bool done = equalize_symbol();
+  const bool done = equalize_symbol(band, ph, h2r, h2i, cnt);
   prof_.equalize += now() - t0;
   if (done) on_frame(cells_.data(), n_cells_);
 }
 
-bool FrontEnd::equalize_symbol() {
+void FrontEnd::equalize(const EqIn &in, const FrameFn &on_frame) {
+  if (in.kind != EqIn::Symbol) return eq_apply(in.kind);
+  const double t0 = now();
+  const bool done = equalize_symbol(in.band, in.ph, in.h2r, in.h2i, in.cnt);
+  prof_.equalize += now() - t0;
+  if (done) on_frame(cells_.data(), n_cells_);
+}
+
+bool FrontEnd::equalize_symbol(const cf *band, int ph, const float *h2r, const float *h2i, const float *cnt) {
   const uint64_t s = sym_out_++;
-  const cf *e1 = &win_[size_t(s % avg_) * N];
-  const int ph = win_ph_[s % avg_];
   // channel per comb carrier from the scattered pilots (z^2: their sign is unknown), interpolated over carriers:
   // amplitude sqrt |h2| and rotation exp(i a / 2), a = arg h2 unwrapped over the carriers (np.unwrap), without
   // atan2: the rotation is a square root of h2 / |h2|, and unwrapping keeps neighbouring angles within pi, so
   // neighbouring rotations within pi / 2 of each other: of the two roots, the one nearer the last
   // (everything per comb carrier is a plain float loop over all 112, so it vectorises)
-  float amp[113], ur[112], ui[112], h2r[112], h2i[112], cnt[112];
-  for (int n = 0; n < 112; n++) h2r[n] = float(h2_sum_[n].real()), h2i[n] = float(h2_sum_[n].imag()), cnt[n] = float(h2_cnt_[n]);
+  float amp[113], ur[112], ui[112];
   for (int n = 0; n < 112; n++) {
     const float hr = cnt[n] > 0 ? h2r[n] / cnt[n] : 1.0f, hi = cnt[n] > 0 ? h2i[n] / cnt[n] : 0.0f;
     const float m = std::sqrt(hr * hr + hi * hi), c = m > 0 ? hr / m : 1.0f;
@@ -382,7 +422,7 @@ bool FrontEnd::equalize_symbol() {
   }
   // linear in between comb carriers (np.interp), amplitude and angle: carrier i of a gap of 8 is multiplied by
   // exp(-i rot) x step^i / amplitude
-  const int b0 = bin(-444), nb = bin(444) + 1 - b0;  // the band: 889 carriers, 8 per gap and the last alone
+  const int b0 = B0, nb = EqIn::NB;  // the band: 889 carriers, 8 per gap and the last alone
   // step = exp(-i (rot[n + 1] - rot[n]) / 8): the 8th root of the turn to the next comb carrier (within pi / 2, so
   // three half angles)
   float sr[112], si[112];
@@ -415,7 +455,7 @@ bool FrontEnd::equalize_symbol() {
   const float *z = reinterpret_cast<const float *>(eq_.data());
   float pw = 0;
   {
-    const float *x = reinterpret_cast<const float *>(&e1[b0]), *sf = &LAY.scale_f[b0];
+    const float *x = reinterpret_cast<const float *>(band), *sf = &LAY.scale_f[b0];
     float *o = reinterpret_cast<float *>(&eq_[b0]);
     for (int j = 0; j < nb; j++) {
       const float a = x[2 * j], b = x[2 * j + 1], re = a * g_re[j] - b * g_im[j], im = a * g_im[j] + b * g_re[j];
@@ -453,9 +493,8 @@ bool FrontEnd::equalize_symbol() {
   const int nd = LAY.n_data, na = LAY.n_all_data;
   const bool special = low < 0.1 * nd, picture = inner >= 0.1 * na;
   if (low > 0.1 * nd) {  // ofdm.py's constellation error: symbols with inner-ring points
-    const double e = double(err) / na;
-    evm_acc_ = have_evm_ ? evm_acc_ + (e - evm_acc_) / 256 : e;
-    have_evm_ = true;
+    const double e = double(err) / na, a = evm_acc_;
+    evm_acc_ = a >= 0 ? a + (e - a) / 256 : e;
   }
 
   // frames: ofdm.frame_starts (a run of 13 QPSK-like symbols, the frame starts 3 before it), then the picture
@@ -488,12 +527,12 @@ bool FrontEnd::equalize_symbol() {
   if (s != frame_start_ + FRAME - 1) return false;
   in_frame_ = false;
   frames_++;
-  last_frame_sym_ = s;
   return true;
 }
 
 Status FrontEnd::status() const {
-  return {locked_, offset_hz_ + cfo_ + SP, drift_ / T * 1e6, have_evm_ ? 10 * std::log10(evm_acc_) : 0.0, frames_, dropped_};
+  const double evm = evm_acc_;
+  return {locked_, offset_hz_ + cfo_ + SP, drift_ / T * 1e6, evm >= 0 ? 10 * std::log10(evm) : 0.0, frames_, dropped_};
 }
 
 }  // namespace hdz

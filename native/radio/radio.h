@@ -1,10 +1,11 @@
 // kepyur-hd radio: one RTL8812BU (wifi-sdr Receiver) + a DSP thread + a decode thread. Copied from kepyur's radio,
 // trimmed to HDZero. Modes:
 //   scan   - tune R1..R8 in turn, keep the channels where the decoder locks (rules.h: list and next watch)
-//   watch  - decode one channel on three threads: the DSP thread resamples (40 -> 27 MS/s), the front-end thread
-//            (pinned to the fastest core) turns that into each frame's picture stream, the decode thread runs the
-//            block decoder (picture stream -> RGBX frame, to the FrameSink). Phone bench: no single core keeps up
-//            with the whole decoder; split this way the slowest stage is the front end, 1.5 x real time on the X925.
+//   watch  - decode one channel on four threads: the DSP thread resamples (40 -> 27 MS/s), the front-end thread
+//            (pinned to the fastest core) finds and corrects each symbol, the equalizer thread turns the symbols
+//            into each frame's picture stream, the decode thread runs the block decoder (picture stream -> RGBX
+//            frame, to the FrameSink). No single core keeps up with the whole decoder, and a Quest 3S core held at
+//            1.65 GHz not with the front end and equalizer together (native/README.md).
 // The Receiver's sink only copies banks into a queue (wifi-sdr rule); everything else runs on the DSP thread.
 // Always 40 MS/s. The gain follows the signal level during a watch (rules.h GainControl) unless set_gain fixes it.
 #pragma once
@@ -79,10 +80,16 @@ private:
   void handle_scan(Bank &b);
   void scan_step_done();
   void frontend_loop();
-  void on_cells(const uint8_t *cells, size_t n);  // front-end thread: one frame's picture stream -> decode queue
+  void equalize_loop();
+  void start_stream();
+  bool reopen();  // DSP thread: a fresh bring-up of the adapter, same settings. False if it could not.
+  void on_cells(const uint8_t *cells, size_t n);  // equalizer thread: one frame's picture stream -> decode queue
 
   FrameSink _frames;
   std::unique_ptr<wsdr::Receiver> _rx;
+  int _fd = -1;                        // what open() was given, for reopen()
+  std::mutex _rxm;                     // reopen() against close(): the receiver is not theirs at once
+  std::atomic<uint64_t> _reopens{0};
   mutable std::mutex _m;  // mode, channels, status fields below
   Mode _mode = Mode::Idle;
   uint64_t _mode_epoch = 0;  // bumped on every mode change; the DSP thread restarts its state
@@ -127,6 +134,21 @@ private:
   std::atomic<uint64_t> _fdropped{0}, _repins{0};  // _repins: times Android moved the front end off its core
   double _fload = 0;  // under _m
 
+  // equalizer thread: the front end's symbols, one batch per block, with the front end that made them
+  struct EBatch {
+    std::shared_ptr<hdz::FrontEnd> fe;
+    std::vector<hdz::EqIn> syms;
+    bool gap;  // batches before this one were dropped: the frame in progress is lost
+  };
+  static constexpr size_t kEqQueue = 256;  // ~50 ms, about 5 symbols (43 kB) each
+  std::thread _equalizer;
+  std::mutex _eqm;
+  std::condition_variable _eqcv;
+  std::deque<EBatch> _eq;
+  std::vector<std::vector<hdz::EqIn>> _epool;
+  std::atomic<uint64_t> _edropped{0};
+  double _eload = 0;  // under _m
+
   // decode thread: picture streams from the front end, one per frame
   static constexpr size_t kDecodeQueue = 4;
   std::thread _decoder;
@@ -140,7 +162,7 @@ private:
   // DSP-thread state
   uint64_t _epoch_seen = ~0ull;
   std::unique_ptr<hdz::Resampler> _rs;
-  hdz::FrontEnd::FrameFn _on_cells;  // used by the front-end thread
+  hdz::FrontEnd::FrameFn _on_cells;  // used by the equalizer thread
   uint64_t _watch_id = 0;
   uint32_t _rs_gen = ~0u;
   double _rs_shift = 0;

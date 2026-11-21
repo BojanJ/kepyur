@@ -1,7 +1,9 @@
 // A stand-in for wsdr::Receiver that plays a recording back as a live, tunable 8812BU (hdz_sim only).
 // The recording's VTX stays at its real frequency: tuning elsewhere moves it in the band, and a step far
 // from it shows only noise. Bank pacing is real time. Env: HDZ_SIM_FILE (.cs16, 40 MS/s), HDZ_SIM_CENTRE (Hz, the
-// recording's hardware centre; default 5660e6, R1 as spike/rec records it).
+// recording's hardware centre; default 5660e6, R1 as spike/rec records it), HDZ_SIM_JAM_S (seconds after the first
+// start at which the stream jams as the chip's send path does on a Quest 3S: no more banks, restarts that fail,
+// then Error; a new open() streams again).
 #include <chrono>
 #include <cmath>
 #include <complex>
@@ -36,6 +38,7 @@ struct Sim {
   double rec_centre = 5660e6;
 };
 Sim *g_sim = nullptr;
+bool g_jammed = false;  // HDZ_SIM_JAM_S has happened
 }  // namespace
 
 Receiver::Receiver(Logger_t log) : _log(std::move(log)) {}
@@ -48,6 +51,11 @@ void Receiver::set_state(RxState s, const std::string &err) {
 }
 
 void Receiver::open(uint16_t pid, const RxSettings &initial, int, const std::string &, int) {
+  close();
+  {
+    std::lock_guard<std::mutex> l(_m);
+    _st = {};
+  }
   const char *f = std::getenv("HDZ_SIM_FILE");
   if (!f) throw std::runtime_error("HDZ_SIM_FILE not set");
   FILE *fp = std::fopen(f, "rb");
@@ -117,7 +125,21 @@ void Receiver::worker() {
   RxSettings s;
   BankMeta m;
   bool first = true;
+  const char *jam = std::getenv("HDZ_SIM_JAM_S");
+  const auto t_jam = std::chrono::steady_clock::now() + std::chrono::duration<double>(jam ? std::atof(jam) : 0);
   while (_active) {
+    if (jam && !g_jammed && std::chrono::steady_clock::now() >= t_jam) {
+      g_jammed = true;
+      for (int n = 1; n <= 5 && _active; n++) {  // receiver.cpp: five faults in a row, then it gives up
+        std::this_thread::sleep_for(std::chrono::milliseconds(n == 1 ? 200 : 400));
+        std::lock_guard<std::mutex> l(_m);
+        _st.restarts++;
+        _st.error = _st.last_fault = "sim: no packet within timeout";
+        _st.state = n < 5 ? RxState::Starting : RxState::Error;
+      }
+      _active = false;
+      break;
+    }
     bool restart;
     {
       std::lock_guard<std::mutex> l(_m);
