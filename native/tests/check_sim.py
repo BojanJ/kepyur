@@ -64,6 +64,12 @@ def main():
           'jam at 3 s: 1 reopen (%s), streaming and locked again, %.0f fps, %d frames'
           % (st['reopens'], v['fps'], len(out) // FRAME), st)
 
+    # the data link through the radio's threads: a VTX on a drone (weak: the picture is broken), Betaflight's OSD
+    st, _, _ = run(sim, 'osd-kepyur-g33-4s.cs16', ['--watch', '5658'], 8)
+    k = st['link']
+    check(k['fc'] == 'BTFL' and (k['cols'], k['rows']) == (50, 18) and k['packets'] >= 500,
+          'drone recording: FC %s, OSD %d x %d, %d packets (%d bad)' % (k['fc'], k['cols'], k['rows'], k['packets'], k['bad']), st)
+
 
 if __name__ == '__main__':
     main()

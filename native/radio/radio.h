@@ -60,6 +60,9 @@ public:
   void record(double seconds, const std::string &prefix);
 
   std::string status_json();  // for the UI (polled)
+  // The watched VTX's data link (its status, the OSD screen). Returns a number that changes whenever the screen does
+  // (also when the watch changes: the screen is then empty).
+  uint32_t osd(hdz::Osd &out);
   std::vector<Channel> channels();
 
 private:
@@ -184,6 +187,8 @@ private:
   int64_t _load_t0_ms = 0;
   uint64_t _status_ticks = 0;
   hdz::Status _vstat{};  // under _m
+  hdz::Osd _osd{};       // under _m: the watched front end's, copied by the equalizer thread
+  uint32_t _osd_gen = 0; // under _m
   float _fps = 0;        // under _m
   uint64_t _decoded_at_last = 0;
   int64_t _fps_t0_ms = 0;

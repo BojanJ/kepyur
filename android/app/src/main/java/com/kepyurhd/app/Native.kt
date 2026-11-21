@@ -21,6 +21,9 @@ object Native {
     /** Debug: save the next [seconds] of watched IQ as [prefix].cs16 + .json. */
     @JvmStatic external fun record(seconds: Double, prefix: String)
     @JvmStatic external fun status(): String
+    /** The watched VTX's OSD into [out] (2 + 53 * 20 shorts): columns, rows, then row by row the character code,
+     *  + 256 for the second font page, 0 = empty. Returns a number that changes whenever the screen does. */
+    @JvmStatic external fun osd(out: ShortArray): Int
     @JvmStatic external fun setSurface(surface: Surface?)
     @JvmStatic external fun log(msg: String)
 }

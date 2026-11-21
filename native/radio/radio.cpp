@@ -345,6 +345,7 @@ void Radio::dsp_loop() {
           hz = _watch_hz;
           _faults.clear();
           _vstat = {};
+          _osd = {}, _osd_gen++;
         }
         KP_LOGI("radio: watch %.3f MHz", hz / 1e6);
         tune(hz);
@@ -544,6 +545,8 @@ void Radio::frontend_loop() {
 void Radio::equalize_loop() {
   boost_thread("equalizer");
   double busy = 0;
+  uint64_t link_packets = 0;  // of the front end whose data link _osd holds
+  const void *link_fe = nullptr;
   int64_t t0 = now_ms();
   while (!_stop) {
     EBatch b;
@@ -563,6 +566,11 @@ void Radio::equalize_loop() {
         b.fe->equalize(lost, _on_cells);
       }
       for (const auto &in : b.syms) b.fe->equalize(in, _on_cells);
+      if (const hdz::Osd &o = b.fe->osd(); o.packets != link_packets || b.fe.get() != link_fe) {
+        std::lock_guard<std::mutex> l(_m);
+        if (o.serial != _osd.serial || b.fe.get() != link_fe) _osd_gen++;
+        _osd = o, link_packets = o.packets, link_fe = b.fe.get();
+      }
       busy += std::chrono::duration<double>(std::chrono::steady_clock::now() - ta).count();
       b.fe.reset();
       std::lock_guard<std::mutex> l(_eqm);
@@ -742,6 +750,12 @@ static std::string jstr(const std::string &s) {
   return o + "\"";
 }
 
+uint32_t Radio::osd(hdz::Osd &out) {
+  std::lock_guard<std::mutex> l(_m);
+  out = _osd;
+  return _osd_gen;
+}
+
 std::string Radio::status_json() {
   std::ostringstream o;
   wsdr::RxStatus rs;
@@ -764,6 +778,12 @@ std::string Radio::status_json() {
   o << ",\"video\":{\"locked\":" << (_vstat.locked ? "true" : "false") << ",\"carrier_hz\":" << _vstat.carrier_hz
     << ",\"clock_ppm\":" << _vstat.clock_ppm << ",\"evm_db\":" << _vstat.evm_db << ",\"frames\":" << _vstat.frames
     << ",\"dropped\":" << _vstat.dropped << ",\"fps\":" << _fps << "}";
+  std::string fc;  // the flight controller's name as the VTX sends it ("BTFL"; ff ff ff ff without one): bytes off the air
+  for (int i = 1; i < 5 && _osd.have_status; i++)
+    if (_osd.status[i] > 0x20 && _osd.status[i] < 0x7f) fc += char(_osd.status[i]);
+  o << ",\"link\":{\"packets\":" << _osd.packets << ",\"bad\":" << _osd.bad << ",\"fc\":"
+    << jstr(fc)
+    << ",\"cols\":" << _osd.cols << ",\"rows\":" << _osd.rows << "}";
   o << ",\"channels\":[";
   for (size_t i = 0; i < _channels.size(); i++) {
     const auto &c = _channels[i];

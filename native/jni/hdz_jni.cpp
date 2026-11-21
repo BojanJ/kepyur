@@ -189,6 +189,19 @@ JNIEXPORT jstring JNICALL Java_com_kepyurhd_app_Native_status(JNIEnv *env, jclas
   return env->NewStringUTF(s.c_str());
 }
 
+// out: [columns, rows, then the screen row by row: character code, + 256 for the second font page, 0 = empty].
+// Returns a number that changes whenever the screen does.
+JNIEXPORT jint JNICALL Java_com_kepyurhd_app_Native_osd(JNIEnv *env, jclass, jshortArray out) {
+  hdz::Osd o;
+  if (!g_radio || env->GetArrayLength(out) < 2 + hdz::Osd::COLS * hdz::Osd::ROWS) return -1;
+  const uint32_t gen = g_radio->osd(o);
+  jshort v[2 + hdz::Osd::COLS * hdz::Osd::ROWS] = {jshort(o.cols), jshort(o.rows)};
+  for (int r = 0; r < o.rows; r++)
+    for (int c = 0; c < o.cols; c++) v[2 + r * o.cols + c] = jshort(o.cell[r][c]);
+  env->SetShortArrayRegion(out, 0, 2 + o.cols * o.rows, v);
+  return jint(gen & 0x7fffffff);
+}
+
 JNIEXPORT void JNICALL Java_com_kepyurhd_app_Native_setSurface(JNIEnv *env, jclass, jobject surface) {
   if (!g_render) return;
   g_render->set_window(surface ? ANativeWindow_fromSurface(env, surface) : nullptr);

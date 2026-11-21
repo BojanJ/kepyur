@@ -35,7 +35,7 @@ that are not built here.
 ## hdz_replay
 
 ```
-hdz_replay REC.cs16 [--offset HZ] [--start S] [--seconds S] [--avg N] [--chunk PAIRS] [--frames | --bits OUT]
+hdz_replay REC.cs16 [--offset HZ] [--start S] [--seconds S] [--avg N] [--chunk PAIRS] [--osd] [--frames | --bits OUT]
 hdz_replay --from-bits CELLS_FILE [--frame N]
 hdz_replay --coef-from-bits CELLS_FILE FRAME OUT_PREFIX
 ```
@@ -47,6 +47,7 @@ hdz_replay --coef-from-bits CELLS_FILE FRAME OUT_PREFIX
 | `--avg N` | scattered-pilot cycles (4 symbols each) the channel estimate averages, centred (default 8) |
 | `--chunk PAIRS` | IQ pairs per `push` (default 65536) |
 | `--frames` | RGBX frames to stdout, the text to stderr; while no frame comes (lock lost, VTX off) the last good one is repeated every 1/60 s of input, so a clip keeps real time |
+| `--osd` | after the status line, the data link: `link packets P bad B status <15 bytes> osd C x R`, then the OSD screen as text (`#`: a symbol of the goggles' font) |
 | `--bits OUT` | the front end alone: each frame's picture stream (334 180 bytes) to OUT |
 | `--from-bits` | the block decoder alone, on such a dump (or `spike/out/ref/NAME.cells`) |
 | `--coef-from-bits` | the block parse alone: DCT coefficients of one frame |
@@ -71,6 +72,7 @@ the script prints the recorder's last line; `stale` > 0 there means samples were
 | `blocks_coef` | coefficients of frame 0 equal the Python's, byte for byte, five recordings | identical |
 | `blocks_rgb` | pictures of frames 0–2 within ±1 per channel of `thumb.rgb` | max diff 1, ≤ 0.003 % of pixels differ |
 | `frontend` | picture stream against the Python's, frames both find, carriers 64–80 (the adapter's notch) counted apart; held to the numbers below (mean within 0.05 points, every frame within 0.5 points of the worst, every clean reference frame found, no more frames than the length allows) | see below |
+| `datalink` | the data link on recordings (`--osd`): `r1-g12` (no flight controller) gives status packets only, none bad; `osd-kepyur-g33-4s` (the VTX on a drone, 28 dB weaker, picture EVM −13 dB) gives Betaflight's 30 × 16 grid with the craft name, on the goggles' 50 × 18 screen. `unit` has it on a made-up stream (packets → blocks → code → noisy cells, either polarity) | 13 packets, 0 bad; 655 packets, 41 bad (`spike/osd.py`, with whole-chunk channel estimates: 734, 0) |
 | `frontend_partial` | `r1-g12` cut inside frames at both ends: every frame equals one of the whole-file run | 29 frames, worst 99.997 % |
 | `e2e` | `--frames` equals `--from-bits` of the same run's `--bits` | identical, 119 frames |
 | `chunks` | `push` in chunks of 1, 4097, 65536 pairs | identical frames |
@@ -81,7 +83,7 @@ the script prints the recorder's last line; `stale` > 0 there means samples were
 | `stress` | made-up long recordings (`spike/make_stress.py` → `spike/out/stress/`): every frame equals one of the `r1-g12` run | see below |
 | `overload` | the front end falling behind (`hdz_overload`: `loop` resampled in banks, from 2 s to 4 s only random runs of them, as the radio's full queue passes on): a picture within 1 s of the drops ending, six seeds. Before the no-picture watchdog (locked 0.5 s without a picture → unlock) seed 4 stayed locked at evm −8 dB with no picture, as the phone did for 20 s | 0.03 s, every seed |
 | `radio_unit` | the radio's rules (`radio/rules.cpp`): scan list merge, what is watched after a scan (a scan that finds nothing keeps the channel being watched), stream restarts → `usb_unstable`, EVM → bars | pass |
-| `sim` | `hdz_sim` (the radio against a recording played as a tunable adapter, real time): `r1-g12` scan lists R1 only and watches it, locked, ≥ 50 fps, nothing dropped; `off-r1` scan lists nothing and idles; a watch gives whole 960 × 720 frames; a stream that jams 3 s in (`HDZ_SIM_JAM_S`) is reopened once and locks again | R1, 56–58 fps |
+| `sim` | `hdz_sim` (the radio against a recording played as a tunable adapter, real time): `r1-g12` scan lists R1 only and watches it, locked, ≥ 50 fps, nothing dropped; `off-r1` scan lists nothing and idles; a watch gives whole 960 × 720 frames; a stream that jams 3 s in (`HDZ_SIM_JAM_S`) is reopened once and locks again; `osd-kepyur-g33-4s` watched gives the FC's name and the 50 × 18 screen in the status | R1, 56–58 fps |
 
 `frontend`, cells equal outside the notch (`--avg 8`); the bar is 99.9 % or the Python's agreement with itself
 where that is lower (`tests/python_self.py`: the same frames decoded from chunks shifted by 0.13 s):
@@ -334,6 +336,37 @@ same frequency and gain) as soon as a restart fails, i.e. a second stream fault 
 when the receiver gives up; status `reopens`. Three reopens in a row without a bank and it stops as before. From
 the Quest's logs that should be about 0.6 s to notice plus 1.6 s of bring-up without a picture per jam. `hdz_sim`
 with `HDZ_SIM_JAM_S=3` plays a jam (ctest `sim`).
+
+## Data link: status and OSD (2026-11-22)
+
+The VTX's status and the flight controller's OSD characters travel beside the picture, on carriers −9, −10, −11
+(layers and how they were found: `spike/README.md` "The data link"; Python: `spike/osd.py`). `dsp/datalink` decodes
+them as the symbols come: the front end's equalizer hands it the three cells of every symbol (by the channel of comb
+carrier −12 alone: the next comb carrier, −4, is in the empty centre), then a Viterbi decoder (K = 7, 133 / 171,
+decided 64 cells back), the 128-bit blocks by their sync words, the bit permutation and idle XOR
+(`DL_PERM`, `DL_IDLE` in `dsp/tables.cpp`), the firmware's packets with their two checksums, and the screen
+(`hdz::Osd`: character codes, + 256 for the second font page, and the status packet's 15 bytes). The screen is the
+goggles' (github.com/hd-zero/hdzero-goggle `src/core/msp_displayport.c` `parser_osd`): always 50 × 18; of a 30 × 16
+row each string starts at column c × 427 >> 8 (the VTX marks string starts) and runs on from there; "HD 30 × 16"
+sits 10 columns in and a row down; 53 × 20 (the VTX firmware's only) is kept as it is.
+A lost lock restarts the stream but keeps the screen.
+
+The radio copies the watched front end's `Osd` after each batch of symbols (`Radio::osd`, status JSON `link`:
+packets, bad, the FC's name, columns, rows). The app polls it 20 times a second (`Native.osd`) and draws it over
+the video (`OsdView`) with the goggles' Betaflight font, `android/app/src/main/assets/osd/BTFL_000.bmp`, unchanged
+from github.com/hd-zero/hdzero-goggle (`mkapp/app/resource/OSD/FC/`, MIT; 24 × 36 px glyphs, grey 7f7f7f =
+transparent). It is laid out as in the goggles (`src/core/osd.c`): a 1280 × 720 screen as tall as the picture and
+centred on it, the 50 × 18 grid of 24 × 36 px cells at (20, 40), so it overhangs a 4:3 picture on both sides; shrunk
+as a whole where the window is narrower than 16:9 (the Quest's panel); hidden while there is no lock.
+
+The VTX (firmware 1.7.0) stays on 30 × 16 unless Betaflight answers its canvas question with exactly 50 × 18 or
+30 × 16 (`parse_get_osd_canvas`): with any other canvas it sends the first 30 columns and 16 rows of what the FC
+draws, as 30 × 16. The owner's drone did that on 2026-11-22: a name placed mid-screen arrived at column 21 of 30.
+
+Cost: equalize + demap 0.145 → 0.175 s for 2 s of signal on the PC (the Viterbi's 64 states, three cells a symbol).
+On the Quest 3S (2026-11-22, `logs/*quest3s-osd`) the overlay drew the name, voltage and timer (30 × 16, before the
+goggles' layout went in; that layout has not been seen on a device). Not tried: a 50 × 18 or 53 × 20 screen from a
+real FC (the layouts are the firmware's and the goggles'); the Betaflight font only, whatever FC the status names.
 
 ## How the front end works
 
