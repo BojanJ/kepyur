@@ -8,6 +8,7 @@
 #include <functional>
 #include <vector>
 
+#include "datalink.h"
 #include "resample.h"
 
 namespace hdz {
@@ -55,6 +56,8 @@ class FrontEnd {
   void push_sync(const std::complex<float> *y, size_t n, std::vector<EqIn> &out);
   void equalize(const EqIn &in, const FrameFn &on_frame);
   Status status() const;
+  // The data link's state. Belongs to the equalizer's side (push, push_resampled or equalize's thread).
+  const Osd &osd() const { return dl_.osd(); }
   const Profile &profile() const { return prof_; }
 
  private:
@@ -122,6 +125,7 @@ class FrontEnd {
   bool seen_start_ = false;
   std::vector<uint8_t> cells_;
   size_t n_cells_ = 0;
+  DataLink dl_;
 
   // status
   Profile prof_;

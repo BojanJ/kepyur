@@ -228,6 +228,7 @@ void FrontEnd::eq_apply(EqIn::Kind k) {
   if (k == EqIn::Unlock && in_frame_) dropped_++;
   in_frame_ = false, special_run_ = 0;
   if (k == EqIn::Lock) sym_out_ = 0;
+  dl_.reset();
 }
 
 void FrontEnd::unlock() {
@@ -471,6 +472,14 @@ bool FrontEnd::equalize_symbol(const cf *band, int ph, const float *h2r, const f
     int vote = 0;
     for (int i = half * 12; i < half * 12 + 12; i++) vote += PILOT_SIGNS[i] * (eq_[LAY.pil[i]].real() > 0 ? 1 : -1);
     sc[half] = float((vote < 0 ? -1 : 1) / std::sqrt(pow_avg_));
+  }
+  {
+    // the data link's cells, carriers -9, -10, -11: by the channel of the comb carrier next to them, -12 (the one
+    // after it, -4, is in the empty centre, so the gains interpolated towards it above are no use here)
+    const int n = (-12 + 444) / 8;
+    const cf h = cf(ur[n], -ui[n]) * (sc[0] / (amp[n] + 1e-30f));
+    const cf c[3] = {band[bin(-9) - b0] * h, band[bin(-10) - b0] * h, band[bin(-11) - b0] * h};
+    dl_.push(c);
   }
   const int mid = bin(0), end = b0 + nb;  // the halves: [b0, mid) and [mid, end) (the centre carries nothing)
   // per symbol: low-amplitude share over ofdm.DATA (frame_starts), inner-point share over the cells every phase

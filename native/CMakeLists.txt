@@ -8,7 +8,7 @@ endif()
 set(HDZ_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/..)
 
 # ---- DSP: no hardware, no file access ----
-set(HDZ_DSP_SOURCES dsp/tables.cpp dsp/blocks.cpp dsp/resample.cpp dsp/fft.cpp dsp/frontend.cpp dsp/hdz.cpp)
+set(HDZ_DSP_SOURCES dsp/tables.cpp dsp/blocks.cpp dsp/resample.cpp dsp/fft.cpp dsp/frontend.cpp dsp/datalink.cpp dsp/hdz.cpp)
 # as kepyur's dsp: -ffast-math lets complex multiplies inline (no NaN-checking __mulsc3) and float sums vectorise
 set_source_files_properties(${HDZ_DSP_SOURCES} PROPERTIES COMPILE_OPTIONS "-O3;-ffast-math")
 add_library(hdz_dsp STATIC ${HDZ_DSP_SOURCES})
@@ -43,6 +43,7 @@ add_test(NAME noise COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/te
 add_test(NAME offset COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_frontend.py --offset ${CMAKE_BINARY_DIR}/hdz_replay)
 add_test(NAME stress COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_stress.py ${CMAKE_BINARY_DIR}/hdz_replay)
 add_test(NAME timeline COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_frontend.py --timeline ${CMAKE_BINARY_DIR}/hdz_replay)
+add_test(NAME datalink COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_datalink.py ${CMAKE_BINARY_DIR}/hdz_replay)
 add_executable(hdz_overload tests/overload.cpp)
 target_link_libraries(hdz_overload PRIVATE hdz_dsp)
 target_compile_options(hdz_overload PRIVATE -O2 -Wall -Wextra)

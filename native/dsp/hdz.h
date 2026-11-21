@@ -33,6 +33,7 @@ class Decoder {
   Decoder &operator=(const Decoder &) = delete;
   void push(const int16_t *iq, size_t pairs, const FrameFn &on_frame);
   Status status() const { return fe_.status(); }
+  const Osd &osd() const { return fe_.osd(); }  // the data link's state (same thread as push)
   Profile profile() const;  // seconds per stage so far
 
  private:

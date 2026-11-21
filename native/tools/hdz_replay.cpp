@@ -81,12 +81,24 @@ struct Args {
   double offset = -1.98e6, start = 0, seconds = 1e30;
   int avg = 8;
   size_t chunk = 65536;
-  bool frames = false, bench = false;
+  bool frames = false, bench = false, osd = false;
 };
 
 void print_status(const hdz::Status &s, double speed, FILE *to) {
   std::fprintf(to, "frames %llu locked %d carrier %.0f Hz clock %.1f ppm evm %.1f dB dropped %llu speed %.1f x real time\n",
                (unsigned long long)s.frames, int(s.locked), s.carrier_hz, s.clock_ppm, s.evm_db, (unsigned long long)s.dropped, speed);
+}
+
+// The data link: packets, the status packet's bytes, the OSD as text ('#': a symbol of the goggles' font).
+void print_osd(const hdz::Osd &o, FILE *to) {
+  std::fprintf(to, "link packets %llu bad %llu status", (unsigned long long)o.packets, (unsigned long long)o.bad);
+  for (int i = 0; i < 15 && o.have_status; i++) std::fprintf(to, " %02x", o.status[i]);
+  std::fprintf(to, "%s osd %d x %d\n", o.have_status ? "" : " none", o.cols, o.rows);
+  for (int r = 0; r < o.rows; r++) {
+    std::fputc('|', to);
+    for (int c = 0; c < o.cols; c++) std::fputc(o.cell[r][c] == 0 ? ' ' : o.cell[r][c] > 32 && o.cell[r][c] < 127 ? o.cell[r][c] : '#', to);
+    std::fputs("|\n", to);
+  }
 }
 
 int replay(const Args &a) {
@@ -137,6 +149,7 @@ int replay(const Args &a) {
   if (bits && std::fclose(bits) != 0) die("cannot write ", a.bits);
   if (a.frames && std::fflush(stdout) != 0) die("cannot write frames");
   print_status(bits ? fe.status() : dec.status(), wall > 0 ? double(pairs) / 40e6 / wall : 0, a.frames ? stderr : stdout);
+  if (a.osd) print_osd(bits ? fe.osd() : dec.osd(), a.frames ? stderr : stdout);
   return 0;
 }
 
@@ -190,9 +203,10 @@ int main(int argc, char **argv) {
       else if (more && !std::strcmp(argv[i], "--chunk")) a.chunk = size_t(std::max(1L, std::atol(argv[++i])));
       else if (!std::strcmp(argv[i], "--frames")) a.frames = true;
       else if (!std::strcmp(argv[i], "--bench")) a.bench = true;
+      else if (!std::strcmp(argv[i], "--osd")) a.osd = true;
       else die("unknown argument ", argv[i]);
     }
     return a.bench ? bench(a) : replay(a);
   }
-  die("usage: hdz_replay --coef-from-bits CELLS_FILE FRAME OUT_PREFIX | --from-bits CELLS_FILE [--frame N] | REC.cs16 [--offset HZ] [--start S] [--seconds S] [--avg N] [--chunk PAIRS] [--frames | --bits OUT]");
+  die("usage: hdz_replay --coef-from-bits CELLS_FILE FRAME OUT_PREFIX | --from-bits CELLS_FILE [--frame N] | REC.cs16 [--offset HZ] [--start S] [--seconds S] [--avg N] [--chunk PAIRS] [--osd] [--frames | --bits OUT]");
 }

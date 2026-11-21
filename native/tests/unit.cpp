@@ -4,12 +4,14 @@
 #include <complex>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <new>
 #include <random>
 #include <type_traits>
 #include <vector>
 
 #include "blocks.h"
+#include "datalink.h"
 #include "fft.h"
 #include "resample.h"
 #include "hdz.h"
@@ -227,6 +229,76 @@ void push_resampled(const char *rec) {
 static_assert(!std::is_copy_constructible_v<hdz::Decoder> && !std::is_move_constructible_v<hdz::Decoder> &&
               !std::is_copy_assignable_v<hdz::Decoder> && !std::is_move_assignable_v<hdz::Decoder>);
 
+// The data link, made up: packets -> 15-byte blocks (flags, sync word, permutation, idle XOR) -> the code -> cells
+// with noise, starting in the middle of a block and with the cells' sign either way.
+void datalink() {
+  uint8_t crc8[256];
+  for (int i = 0; i < 256; i++) {
+    int c = i;
+    for (int k = 0; k < 8; k++) c = (c & 0x80) ? ((c << 1) ^ 0xD5) & 0xFF : (c << 1) & 0xFF;
+    crc8[i] = uint8_t(c);
+  }
+  std::vector<uint8_t> bytes;
+  const auto packet = [&](uint8_t type, std::vector<uint8_t> d) {
+    std::vector<uint8_t> p = {0x56, 0x80, type, uint8_t(d.size())};
+    p.insert(p.end(), d.begin(), d.end());
+    uint8_t c0 = 0, c1 = 0;
+    for (uint8_t v : p) c0 ^= v, c1 = crc8[c1 ^ v];
+    p.push_back(c0), p.push_back(c1);
+    bytes.insert(bytes.end(), p.begin(), p.end());
+  };
+  const std::vector<uint8_t> status = {0x99, 'B', 'T', 'F', 'L', 7, 0x87, 0, 0, 0x5c, 3, 0xaa, 1, 7, 0};
+  packet(0xFF, status);
+  packet((1 << 5) | 9, {0x06, 0, 0, 0, 0, 0, 0x02, 'H', 'D', 0x7b, 0x04});  // 50 x 18, row 9: columns 1, 2, 49; the third on page 2
+  bytes.insert(bytes.end(), {0x56, 0x80, 0x29, 3, 1, 2, 3, 0, 0});            // a packet with wrong checksums
+  packet((1 << 5) | 17, {0x01, 0, 0, 0, 0, 0, 0, 'Z', 0});
+  packet(0xFF, status);
+  packet(10, {0x00, 0x00, 0x60, 0x00, 0x00, 0x00, 0x20, 0x00, 'H', 'D'});  // 30 x 16, row 10: a string at column 21
+  packet((2 << 5) | 3, {0x01, 0, 0, 0, 0, 0, 0, 0, 'Q', 0});                 // HD 30 x 16, row 3, column 0
+  while (bytes.size() % 15) bytes.push_back(0);
+  for (int flip = 0; flip < 2; flip++) {
+    std::vector<uint8_t> bits;
+    int place = 5;
+    const auto block = [&](const uint8_t *data) {  // nullptr: idle
+      uint8_t b[128];
+      for (int i = 0; i < 128; i++) b[i] = (hdz::DL_IDLE[place][i / 8] >> (7 - i % 8)) & 1;
+      if (data) {
+        b[0] = b[1] = 1;
+        for (int d = 0; d < 120; d++) b[8 + hdz::DL_PERM[d]] ^= (data[d / 8] >> (7 - d % 8)) & 1;
+      }
+      bits.insert(bits.end(), b, b + 128);
+      place = (place + 1) % 8;
+    };
+    for (int i = 0; i < 12; i++) block(nullptr);
+    for (size_t i = 0; i < bytes.size(); i += 15) {
+      block(&bytes[i]);
+      if (i == 30) block(nullptr);  // an idle block inside a packet
+    }
+    for (int i = 0; i < 3; i++) block(nullptr);
+    std::mt19937 rng(7);
+    std::normal_distribution<float> noise(0, 0.6f);
+    hdz::DataLink dl;
+    int reg = 0;
+    std::complex<float> c[3];
+    for (size_t i = 77; i + 3 <= bits.size(); i += 3) {  // from the middle of a block
+      for (int k = 0; k < 3; k++) {
+        reg = ((reg << 1) | bits[i + k]) & 127;
+        const float u = __builtin_parity(reg & 0b1101101) ? 1.0f : -1.0f, v = __builtin_parity(reg & 0b1001111) ? 1.0f : -1.0f;
+        c[k] = std::complex<float>(v + noise(rng), u + noise(rng)) * (flip ? -1.0f : 1.0f);
+      }
+      dl.push(c);
+    }
+    const hdz::Osd &o = dl.osd();
+    assert(o.packets == 6 && o.bad == 1 && o.have_status && !memcmp(o.status, status.data(), 15));
+    assert(o.cols == 50 && o.rows == 18 && o.serial == 5);  // the size, then four rows
+    assert(o.cell[10][35] == 'H' && o.cell[10][36] == 'D' && o.cell[10][21] == 0);  // 21 * 427 >> 8 = 35, as the goggles
+    assert(o.cell[4][10] == 'Q');                                                  // 10 columns in, a row down
+    assert(o.cell[9][1] == 'H' && o.cell[9][2] == 'D' && o.cell[9][49] == 0x7b + 256 && o.cell[9][0] == 0 && o.cell[17][0] == 'Z');
+    dl.reset();
+    assert(dl.osd().cell[9][1] == 'H' && dl.osd().serial == 5);  // the screen stays
+  }
+}
+
 int main(int argc, char **argv) {
   static_assert(hdz::STREAM == 334180);
   assert(hdz::W == 960 && hdz::H == 720 && hdz::ROWS * 8 == hdz::H && hdz::UNITS * 16 == hdz::W);
@@ -235,6 +307,7 @@ int main(int argc, char **argv) {
   resampler();
   ramp();
   fft();
+  datalink();
   if (argc > 1) decoder_no_alloc(argv[1]);
   if (argc > 1) push_resampled(argv[1]);
   std::puts("unit ok");
