@@ -91,6 +91,16 @@ void turn_to(const float *__restrict xr, const float *__restrict xi, const float
   for (int i = 0; i < n; i++) y[2 * i] = xr[i] * cr[i] - xi[i] * ci[i], y[2 * i + 1] = xr[i] * ci[i] + xi[i] * cr[i];
 }
 
+// (fr, fi)[i] += x[i] * conj(y[i]) over re, im pairs; returns the sum of |x[i]|^2
+float corr_add(const float *__restrict x, const float *__restrict y, float *__restrict fr, float *__restrict fi, int n) {
+  float pw = 0;
+  for (int i = 0; i < n; i++) {
+    const float xr = x[2 * i], xi = x[2 * i + 1], yr = y[2 * i], yi = y[2 * i + 1];
+    fr[i] += xr * yr + xi * yi, fi[i] += xi * yr - xr * yi, pw += xr * xr + xi * xi;
+  }
+  return pw;
+}
+
 }  // namespace
 
 FrontEnd::FrontEnd(double offset_hz, int avg_cycles)
@@ -158,15 +168,20 @@ bool FrontEnd::acquire() {
   if (ny_ > RING / 2 && acq_from_ < ny_ - RING / 2) acq_from_ = ny_ - RING / 2;  // stale: start from recent samples
   if (ny_ < acq_from_ + need) return false;
   const uint64_t a = acq_from_;
-  std::complex<double> f[T] = {};
-  double power = 0;
+  // a re-lock is one block's work 20 times over when done sample by sample in double (a fade asks for many in a row
+  // and the Quest's front end then falls behind): float sums over the ring's straight runs, symbol by symbol
+  float fr[T] = {}, fi[T] = {};
+  double power = 0;  // of the same 200 symbols
   for (int s = 0; s < ACQ_SYMS; s++)
-    for (int n = 0; n < T; n++) {
-      const uint64_t p = a + uint64_t(s) * T + n;
-      f[n] += std::complex<double>(at(p) * std::conj(at(p + N)));
+    for (int n = 0; n < T;) {
+      const uint64_t i = (a + uint64_t(s) * T + n) & (RING - 1), j = (i + N) & (RING - 1);
+      const int len = int(std::min<uint64_t>(T - n, RING - std::max(i, j)));
+      power += corr_add(reinterpret_cast<const float *>(&ring_[i]), reinterpret_cast<const float *>(&ring_[j]), fr + n, fi + n, len);
+      n += len;
     }
-  for (uint64_t p = a; p < a + need; p++) power += std::norm(at(p));
-  power /= double(need);
+  power /= double(ACQ_SYMS) * T;
+  std::complex<double> f[T];
+  for (int n = 0; n < T; n++) f[n] = {fr[n], fi[n]};
   std::complex<double> w = 0, best_w = 0;
   int best_i = 0;
   for (int m = 0; m < CP; m++) w += f[m];
@@ -184,12 +199,13 @@ bool FrontEnd::acquire() {
   // empty centre carriers up with the mask
   std::vector<double> &p = pow_bins_;
   std::fill(p.begin(), p.end(), 0.0);
+  const double cfo_before = cfo_;
+  cfo_ = fine, nco_at_ = double(a), nco_phase_ = 0;  // fft_symbol takes `fine` out as it does the carrier when tracking
   for (int s = 0; s < SEARCH_SYMS; s++) {
-    const uint64_t st = a + best_i + uint64_t(s) * T + CP - BACK;
-    for (int n = 0; n < N; n++) fft_buf_[n] = at(st + n) * std::polar(1.0f, float(-2 * M_PI * std::fmod(fine * double(st + n - a) / FS, 1.0)));
-    fft1024(fft_buf_.data());
-    for (int n = 0; n < N; n++) p[n] += std::norm(fft_buf_[n]);
+    fft_symbol(double(a + best_i + uint64_t(s) * T));
+    for (int n = 0; n < N; n++) p[n] += tr_[n] * tr_[n] + ti_[n] * ti_[n];
   }
+  cfo_ = cfo_before;  // (a failed search leaves the status as it was)
   int best_d = 0;
   double best_score = -1e300, occ = 0, hole = 0;
   for (int d = -6; d <= 6; d++) {

@@ -215,6 +215,25 @@ the GCC build above there is an x86-64 build by that compiler with those flags, 
 - Not measured: any of this on the phone or the Quest. Not done: the colour at half width through the IDCT and
   the colour loop (the chroma IDCT is twice the luma's now), 28 or 24 resampler taps.
 
+Round 21 (2026-11-22) is for the re-lock. On a Quest 3S in flight the front end dropped blocks in bursts
+(1478 in 55 s, 973 in 30 s at a 2.05 GHz cap) while its load was 50–74 %: the radio's `stall:` log lines showed
+single blocks of 2–3 ms of CPU where one normally takes 0.1 ms. That is `FrontEnd::acquire`, which did its 200
+symbols of prefix correlation sample by sample in double and its 64 search symbols through 65 536 `std::polar`;
+in a fade the lock is lost and retaken every 8 ms or so, the front end falls behind, drops blocks, and the gaps
+unlock it again.
+
+- `acquire`: the correlation as float sums over the ring's straight runs (`corr_add`, vectorised by GCC and the
+  NDK's Clang), the search symbols through `fft_symbol` (the tracker's ramp table and split FFT). On this PC a
+  failed attempt 1.05 → 0.3 ms, a good one with the 200 waiting symbols' tracking 1.45 → 0.75 ms.
+- `hdz_queue REC.cs16 [OFFSET_HZ [SCALE]]` replays the radio's front-end queue on a recording (blocks arrive in
+  real time, 256 wait, the oldest is dropped; timings × SCALE). `phone-124122` (a fade, 66 frames when decoded
+  offline), before → now: × 8: 8136 blocks dropped, 7 frames → **0 dropped, 66 frames**, deepest queue 67 of 256;
+  × 10: 3241 dropped, 29 frames → 0, 66, queue 94; × 12: 11383, 7 → 0, 66, queue 170.
+- Output: picture streams of `r1-g12`, `gratings-22`, `levels-10` identical; `colours`, `edges-05`, `loop`,
+  `phone-124122` differ in 1–10 bytes of 10–200 million.
+- Not measured: on the Quest itself (it was offline on adb). Not done: `track` still unlocks after 8 symbols
+  (0.3 ms) without pilot coherence; holding the timing through a short fade would avoid the re-lock altogether.
+
 ## Radio: hdz_live and hdz_sim
 
 ```
