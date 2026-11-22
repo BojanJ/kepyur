@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <ctime>
 #include <sstream>
 #include <stdexcept>
 
@@ -24,6 +25,11 @@ int64_t now_ms() {
 }
 
 namespace {
+double thread_cpu_s() {  // cpu time this thread has had: against the wall clock it tells a slow path from not running
+  timespec ts;
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+  return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
 constexpr double kFs = 40e6;
 constexpr int kRate = 1;              // rate_sel: 40 MS/s (HDZero occupies 23.4 MHz)
 constexpr double kScanCapture = 0.03; // s of IQ per scan step: the decoder's lock-on reads ~10 ms, then tracks
@@ -475,9 +481,13 @@ void Radio::frontend_loop() {
   uint64_t watch = 0;
   double busy = 0;
   int64_t t0 = now_ms(), t_pin = t0;
+  auto t_prev = std::chrono::steady_clock::now();  // the block before: when it was taken, the cpu time then
+  double cpu_prev = thread_cpu_s();
+  bool deep = false;  // the queue is half full and that was logged
   while (!_stop) {
     FBlock blk;
     bool have = false;
+    size_t depth = 0;
     {
       std::unique_lock<std::mutex> l(_fqm);
       _fqcv.wait_for(l, std::chrono::milliseconds(200), [&] { return !_fq.empty() || _stop; });
@@ -485,6 +495,7 @@ void Radio::frontend_loop() {
         blk = std::move(_fq.front());
         _fq.pop_front();
         have = true;
+        depth = _fq.size();
       }
     }
     if (!have && fe) {  // 200 ms without samples: not watching (or the stream stalled): drop the old status
@@ -494,6 +505,19 @@ void Radio::frontend_loop() {
     }
     if (have) {
       const auto ta = std::chrono::steady_clock::now();
+      // A stall, for reading after a flight: a block 20 ms after the one before (they come every 0.2 ms), or the queue
+      // half full. Long with the cpu = a slow path here; long without = this thread did not run (queue deep) or no
+      // samples came (queue empty); deep without a long block = every block slow (see the load).
+      const double gap = std::chrono::duration<double>(ta - t_prev).count(), cpu = thread_cpu_s();
+      const bool was_deep = deep;
+      deep = depth >= (deep ? kFrontEndQueue / 8 : kFrontEndQueue / 2);
+      if (fe && blk.watch == watch && (gap >= 0.020 || (deep && !was_deep)))
+        KP_LOGW("stall: front end: %.1f ms since the block before, %.1f ms of it on the cpu, queue %zu of %zu, busy "
+                "%.0f of the last %lld ms, dropped front end %llu",
+                gap * 1e3, (cpu - cpu_prev) * 1e3, depth, kFrontEndQueue, busy * 1e3, (long long)(now_ms() - t0),
+                (unsigned long long)_fdropped.load());
+      t_prev = ta;
+      cpu_prev = cpu;
       if (!fe || blk.watch != watch) {
         fe = std::make_shared<hdz::FrontEnd>(blk.shift);
         watch = blk.watch;

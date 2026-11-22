@@ -132,7 +132,12 @@ JNIEXPORT void JNICALL Java_com_kepyurhd_app_Native_init(JNIEnv *env, jclass, js
   set_log_sink(file_sink);
   if (!g_render) g_render = std::make_unique<Renderer>();
   if (!g_radio) g_radio = std::make_unique<Radio>([](const uint8_t *rgbx) { g_render->post(rgbx); });
-  KP_LOGI("kepyur-hd native ready");
+  char day[16];  // the file's lines carry the time only: the date once per start, to find a flight afterwards
+  const time_t now = time(nullptr);
+  tm t;
+  localtime_r(&now, &t);
+  strftime(day, sizeof day, "%Y-%m-%d", &t);
+  KP_LOGI("kepyur-hd native ready, %s", day);
 }
 
 JNIEXPORT jstring JNICALL Java_com_kepyurhd_app_Native_usb3Switch(JNIEnv *env, jclass, jint fd) {
