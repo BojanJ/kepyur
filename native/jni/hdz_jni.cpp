@@ -3,6 +3,7 @@
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
 #include <jni.h>
+#include <sys/stat.h>
 
 #include <atomic>
 #include <condition_variable>
@@ -126,7 +127,13 @@ JNIEXPORT void JNICALL Java_com_kepyurhd_app_Native_init(JNIEnv *env, jclass, js
   const char *p = env->GetStringUTFChars(log_path, nullptr);
   {
     std::lock_guard<std::mutex> lk(g_log_m);
-    if (!g_log) g_log = std::fopen(p, "a");
+    if (!g_log) {
+      // the file only ever grew: over 4 MB (a watch writes about 0.25 MB an hour) it becomes the one older file
+      // shortcut: the size is looked at when the app starts only, look while it runs if one run can write MBs
+      struct stat st;
+      if (stat(p, &st) == 0 && st.st_size > (4 << 20)) std::rename(p, (std::string(p) + ".1").c_str());
+      g_log = std::fopen(p, "a");
+    }
   }
   env->ReleaseStringUTFChars(log_path, p);
   set_log_sink(file_sink);
