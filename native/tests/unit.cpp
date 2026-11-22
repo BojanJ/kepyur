@@ -113,12 +113,15 @@ void resampler() {
     auto y = resample(tone(OFFSET + f, 20000), 20000);
     const double hz = peak_hz(y, 2000), db = 20 * std::log10(rms(y, 2000) / want);
     std::printf("resampler: tone %+.1f MHz -> %+.3f MHz, %+.3f dB\n", f / 1e6, hz / 1e6, db);
-    assert(std::abs(hz - f) <= 27e6 / 4096 && std::abs(db) <= 0.2);
+    assert(std::abs(hz - f) <= 27e6 / 4096 && std::abs(db) <= (std::abs(f) > 11e6 ? 0.3 : 0.1));  // the edge droops, see resample.cpp
   }
-  auto y = resample(tone(OFFSET + 15e6, 20000), 20000);
-  const double db = 20 * std::log10(rms(y, 2000) / want);
-  std::printf("resampler: tone +15 MHz -> %.1f dB\n", db);
-  assert(db <= -45);
+  // what aliases onto the band: from 27 - 11.75 = 15.25 MHz out (the first lands on the outermost carrier)
+  for (double f : {15.25e6, -15.25e6, 16e6, 18e6, -19.5e6}) {
+    auto y = resample(tone(OFFSET + f, 20000), 20000);
+    const double db = 20 * std::log10(rms(y, 2000) / want);
+    std::printf("resampler: tone %+.2f MHz -> %.1f dB\n", f / 1e6, db);
+    assert(db <= -54);
+  }
   const auto iq = tone(OFFSET + 3.1e6, 1000000);
   const auto whole = resample(iq, iq.size());
   assert(whole.size() + 1 >= 675000 && whole.size() <= 675001);

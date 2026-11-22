@@ -159,9 +159,14 @@ over the whole file (noise is cheaper than signal). Still to capture: a power in
 | 15 | resampler: the mixer multiplies by an oscillator table rebuilt every 4096 inputs (the 8 stepping rotators stayed scalar in the ARM build) | 2.0 × | 0.29 | | | | |
 | 16 | colour from three straight arrays (chroma stored at the luma's width; `x >> 1` kept the loop scalar on ARM); the IDCT scans only the coefficients a block can carry (32 luma, 16 chroma) | **2.0 ×** | | | | 0.355 | 0.054 |
 
+| 17 | colour: the pixel store by `__builtin_memcpy` (Android builds define `_FORTIFY_SOURCE=2`, whose checked `memcpy` kept the loop scalar there; nothing changes in this PC's GCC build) | 2.0 × | | | | | 0.054 |
+| 18 | block parse: a block's bits in one 128-bit word, gathered eight cells at a time; each group cut out as one 64-bit piece and read without branches | | | | | | |
+| 19 | IDCT along the lines, then down, over the whole corner a block can carry (no test for zero coefficients; lines i and 7 − i from the even and odd sums), four floats at a time by the compilers' vector type (`dsp/vec.h`), straight into the row's arrays | | | | | 0.169 | |
+| 20 | resampler 32 taps per phase (cutoff 13.15 MHz), the taps four at a time (`vec.h`) | **2.6 ×** | 0.236 | 0.106 | 0.174 | 0.169 | 0.054 |
+
 Rounds 1–11 stopped at **1.3 × real time** on one core of this PC with plain SSE2 code (no `-march`). Tried and
 not kept: a sparse IDCT that cuts the loops to the nonzero rows and columns (slower: the cut loops stop
-vectorising), a 32-tap resampler (misses 45 dB at 15 MHz).
+vectorising), a 32-tap resampler with the 40-tap one's cutoff (misses 45 dB at 15 MHz; round 20 moves the cutoff).
 
 Rounds 12–16 (2026-11-20) are for the phone throttled and for a Quest 3 (one core about 0.4 of the X925): the
 front end without the resampler went from 0.69 s to **0.25 s** for 2 s of signal on this PC (2.7 ×), the whole
@@ -171,8 +176,44 @@ the NDK's Clang reports each as vectorised (`-Rpass=loop-vectorize`; the per-sym
 against round 11, picture cells of `r1-g12`, `gratings-22`, `edges-05`, `levels-10` 100.0000 % equal, `colours`
 99.9999 %; the arm64 build run under `qemu-aarch64` gives the PC's cells for `r1-g12`. Where the rest is: block
 decode 0.355 s (parse about half, IDCT half), resampler 0.29 s (the 40-tap dot products), equalize 0.145 s, FFT
-0.046 s. Not tried: parsing the block stream straight from the cells instead of through 88-byte bit arrays;
-decoding picture rows on two threads (the caller owns threads).
+0.046 s. Not tried then: parsing the block stream straight from the cells instead of through 88-byte bit arrays;
+decoding picture rows on two threads (both done in rounds 17–20).
+
+Rounds 17–20 (2026-11-22) are for the decode thread, the fullest one on a Quest 3S (82–88 % at 1.65 GHz), and
+were measured on this PC only. What a device runs is the NDK's Clang with the Android toolchain's flags, so beside
+the GCC build above there is an x86-64 build by that compiler with those flags, run here
+(`-DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake -DANDROID_ABI=x86_64
+-DANDROID_PLATFORM=29 -DANDROID_STL=c++_static -DHDZ_RADIO=OFF -DCMAKE_EXE_LINKER_FLAGS=-static`); `r1-g12`, one core:
+
+| NDK Clang, x86-64 | speed | resample | sync + FFT | equalize + demap | block decode | colour |
+|---|---|---|---|---|---|---|
+| round 16 | 2.1 × | 0.264 s | 0.118 | 0.148 | 0.276 | 0.115 |
+| round 20 | **2.8 ×** | 0.244 | 0.117 | 0.150 | **0.141** | **0.032** |
+
+- Colour was 3 × slower in every Android build than the vectorisation remarks said: `-D_FORTIFY_SOURCE=2` (always
+  on in the NDK's CMake toolchain) replaces `std::memcpy` by a checked one, and the loop stays scalar. Check
+  remarks with the toolchain's flags (`native/build-arm64/CMakeFiles/hdz_dsp.dir/flags.make`), not with `-O3` alone.
+  With them, arm64: the same loops vectorise as before in `fft`, `frontend`, `datalink`, and now the colour loop.
+- The block decoder mispredicted 7.5 branches a block (`perf stat`: 58 M over 357 frames), a quarter of its time:
+  the bit-by-bit field loops, the groups that are there or not, the test for zero coefficients. Now 7 M.
+  The decoder alone on `r1-g12`'s picture streams, Clang as above: 3.23 → **1.47 ms a frame** (blocks 2.26 → 1.18,
+  colour 0.97 → 0.29); GCC 3.37 → 1.89.
+- `vec.h` (GCC / Clang vector type, no intrinsics) is used in two places only, where plain loops of a short fixed
+  length came out scalar in one compiler or the other: the IDCT (Clang left the pass down the block scalar) and
+  the resampler's taps (Clang unrolls a loop of 32 and then does not vectorise it: 2 × slower than 40 taps).
+- Resampler: what aliases onto the band starts at 27 − 11.75 = 15.25 MHz, not at 15 MHz; with the cutoff at
+  13.15 MHz 32 taps are 55 dB down from there (`unit`: −61.6 dB at ±15.25 MHz, −0.20 dB at ±11.5 MHz; −0.5 dB at
+  the outermost carrier, taken out by the equalizer with the channel). EVM and frames as before on `r1-g12`,
+  `colours`; the weak `phone-124122` gives 66 frames, 5 dropped, evm −7.0 dB (40 taps: 65, 4, −6.9 dB). 28 and 24 taps reach 55 dB
+  too, with −1.4 and −2.6 dB at the edge and 0.231 and 0.198 s: not taken.
+- Output: frames within ±1 of round 16's on the five recordings (≥ 99.9996 % of bytes equal), from the same
+  picture streams; picture streams 99.994–99.996 % equal (`colours` 99.68 %, the 32 taps), and their agreement
+  with the Python as before (`frontend`: `colours` 98.184 %, was 98.179 %; the others unchanged).
+- The radio (below) now decodes each frame on two threads. `hdz_sim` on this PC, `r1-g12` in real time, round 16
+  → now: decode thread 23 % → **8 %** of a core per frame, DSP thread about 22 % → 19 %, the others as before.
+- A profiler here: `nix-shell -p perf binutils --run 'perf record ...'` (not in `shell.nix`).
+- Not measured: any of this on the phone or the Quest. Not done: the colour at half width through the IDCT and
+  the colour loop (the chroma IDCT is twice the luma's now), 28 or 24 resampler taps.
 
 ## Radio: hdz_live and hdz_sim
 
@@ -185,10 +226,11 @@ hdz_live --scan --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 960
 The app's radio on the desktop (the adapter on this PC): scan R1–R8 (tune each carrier, 30 ms of samples, a fresh
 front end: listed if it locks), then watch. Status JSON on stderr once a second. Always 40 MS/s; the gain follows the
 signal during a watch unless `--gain DB` fixes it (below).
-Watching runs on four threads: the DSP thread unpacks banks (int16 = LA × 16, as `.cs16`) and resamples, the
+Watching runs on five threads: the DSP thread unpacks banks (int16 = LA × 16, as `.cs16`) and resamples, the
 front-end thread (pinned to the core with the highest max frequency) finds and corrects each symbol
 (`FrontEnd::push_sync`), the equalizer thread makes each frame's picture stream from the symbols
-(`FrontEnd::equalize`), the decode thread turns it into RGBX. Each queue drops its oldest entry when full
+(`FrontEnd::equalize`), the decode thread and a helper turn it into RGBX (each takes the next picture row not yet
+taken, `decode_rows`; `decode_load` is the decode thread's time per frame). Each queue drops its oldest entry when full
 (`fe_dropped`, `eq_dropped`, `decode_dropped`), never waits; after a dropped batch of symbols the equalizer gives
 up the frame in progress and waits for the next frame start.
 
@@ -371,7 +413,9 @@ real FC (the layouts are the firmware's and the goggles'); the Betaflight font o
 ## How the front end works
 
 - `Resampler`: mix the carrier to 0 Hz (an oscillator table, rebuilt from the exact phase every 4096 inputs),
-  40 → 27 MS/s with a 27-phase polyphase FIR (40 taps per phase, Kaiser, cutoff 13.3 MHz, 55 dB from 15 MHz).
+  40 → 27 MS/s with a 27-phase polyphase FIR (32 taps per phase, Kaiser, cutoff 13.15 MHz: 55 dB from 15.25 MHz,
+  where what aliases onto the band starts; −0.2 dB at 11.5 MHz and −0.5 dB at the outermost carrier, which the
+  equalizer takes out with the channel).
 - Acquire: `ofdm.cp_start` over 200 symbols (prefix timing, fine carrier; metric ≥ 0.5), then the whole-carrier
   offset from 64 symbols' power against the band and the empty centre (±6 carriers; refused unless the centre
   is below a quarter of the band's power).

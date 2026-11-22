@@ -611,6 +611,32 @@ void Radio::on_cells(const uint8_t *cells, size_t n) {
 void Radio::decode_loop() {
   boost_thread("decode");
   std::vector<uint8_t> rgbx(size_t(hdz::W) * hdz::H * 4);
+  // Two threads decode each frame: this one and a helper each take the next picture row not yet taken, so the
+  // split follows whichever core is faster at the moment and a helper that wakes late costs nothing (whole frames
+  // kept one Quest 3S core at 1.65 GHz 82-88 % busy).
+  std::mutex hm;
+  std::condition_variable hcv;
+  const std::vector<uint8_t> *job = nullptr;  // under hm: a frame the helper has not joined yet
+  bool helping = false, quit = false;         // under hm
+  std::atomic<int> next_row{0};
+  const auto rows = [&](const std::vector<uint8_t> &cells) {
+    for (int r; (r = next_row.fetch_add(1)) < hdz::ROWS;) hdz::decode_rows(cells.data(), cells.size(), rgbx.data(), r, r + 1);
+  };
+  std::thread helper([&] {
+    boost_thread("decode helper");
+    std::unique_lock<std::mutex> l(hm);
+    for (;;) {
+      hcv.wait(l, [&] { return job || quit; });
+      if (!job) return;
+      const std::vector<uint8_t> *cells = job;
+      job = nullptr, helping = true;
+      l.unlock();
+      rows(*cells);
+      l.lock();
+      helping = false;
+      hcv.notify_all();
+    }
+  });
   double busy = 0;
   int64_t t0 = now_ms();
   _fps_t0_ms = t0;
@@ -627,7 +653,18 @@ void Radio::decode_loop() {
     }
     if (!cells.empty()) {
       const auto ta = std::chrono::steady_clock::now();
-      hdz::decode_frame(cells.data(), cells.size(), rgbx.data());
+      next_row = 0;
+      {
+        std::lock_guard<std::mutex> l(hm);
+        job = &cells;
+      }
+      hcv.notify_all();
+      rows(cells);
+      {
+        std::unique_lock<std::mutex> l(hm);
+        job = nullptr;  // if the helper never woke, this thread did every row
+        hcv.wait(l, [&] { return !helping; });
+      }
       _frames(rgbx.data());
       _decoded++;
       busy += std::chrono::duration<double>(std::chrono::steady_clock::now() - ta).count();
@@ -645,6 +682,12 @@ void Radio::decode_loop() {
       t0 = t;
     }
   }
+  {
+    std::lock_guard<std::mutex> l(hm);
+    quit = true;
+  }
+  hcv.notify_all();
+  helper.join();
 }
 
 // Debug recording: the watched IQ as .cs16 (int16 I, Q = LA value x 16), whole banks.

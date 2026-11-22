@@ -4,7 +4,11 @@
 #include <cmath>
 #include <complex>
 
+#include "vec.h"
+
 namespace hdz {
+
+static_assert(Resampler::TAPS % 8 == 0);
 
 namespace {
 
@@ -35,12 +39,14 @@ void ramp(float *__restrict cr, float *__restrict ci, int n, double a, double b)
   extend(8, 16, 8, w8), extend(16, 32, 16, w16), extend(32, n, 32, w16 * w16);
 }
 
-// Kaiser-windowed sinc at UP x 40 MS/s: passband to 11.7 MHz (the outermost carrier), cutoff 13.3 MHz, 55 dB
-// stopband from about 15 MHz, so nothing aliases onto the occupied band (27 - 11.7 = 15.3 MHz).
+// Kaiser-windowed sinc at UP x 40 MS/s, cutoff 13.15 MHz: at least 55 dB down from 15.25 MHz, which is where
+// what would alias onto the occupied band starts (27 - 11.75 MHz, the outermost carrier and the carrier's own
+// offset). The passband is flat to 11 MHz and droops to -0.2 dB at 11.5 MHz and -0.5 dB at the outermost carrier:
+// the equalizer takes that out with the channel (signal and noise droop alike), and it buys 32 taps for 40.
 Resampler::Resampler(double offset_hz)
     : h_(size_t(UP) * TAPS), re_(TAPS - 1 + BLOCK), im_(TAPS - 1 + BLOCK), osc_r_(BLOCK), osc_i_(BLOCK), cycles_per_sample_(-offset_hz / 40e6) {
   const int len = UP * TAPS;
-  const double fs = 40e6 * UP, fc = 13.3e6 / fs, beta = 5.1, mid = (len - 1) / 2.0;
+  const double fs = 40e6 * UP, fc = 13.15e6 / fs, beta = 5.1, mid = (len - 1) / 2.0;
   std::vector<double> p(len);
   double sum = 0;
   for (int j = 0; j < len; j++) {
@@ -67,9 +73,15 @@ size_t Resampler::process(const int16_t *iq, size_t pairs, std::complex<float> *
     for (; t_ / UP < fill_; t_ += DOWN) {
       const int b = int(t_ / UP), ph = int(t_ % UP);
       const float *h = &h_[size_t(ph) * TAPS], *xr = &re_[b - (TAPS - 1)], *xi = &im_[b - (TAPS - 1)];
-      float re = 0, im = 0;
-      for (int k = 0; k < TAPS; k++) re += h[k] * xr[k], im += h[k] * xi[k];
-      out[n_out++] = {re, im};
+      // four taps at a time (vec.h: as a plain loop of 32, Clang leaves it scalar), into two sums each so the
+      // additions do not wait on one another
+      f4 re = {}, im = {}, re2 = {}, im2 = {};
+      for (int k = 0; k < TAPS; k += 8) {
+        const f4 hk = load4(h + k), hk2 = load4(h + k + 4);
+        re += hk * load4(xr + k), im += hk * load4(xi + k);
+        re2 += hk2 * load4(xr + k + 4), im2 += hk2 * load4(xi + k + 4);
+      }
+      out[n_out++] = {sum4(re + re2), sum4(im + im2)};
     }
     if (fill_ == TAPS - 1 + BLOCK) {  // keep the last TAPS - 1 as history
       std::copy(re_.end() - (TAPS - 1), re_.end(), re_.begin());

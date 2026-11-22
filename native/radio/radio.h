@@ -1,11 +1,12 @@
-// kepyur-hd radio: one RTL8812BU (wifi-sdr Receiver) + a DSP thread + a decode thread. Copied from kepyur's radio,
+// kepyur-hd radio: one RTL8812BU (wifi-sdr Receiver) + a DSP thread + decode threads. Copied from kepyur's radio,
 // trimmed to HDZero. Modes:
 //   scan   - tune R1..R8 in turn, keep the channels where the decoder locks (rules.h: list and next watch)
-//   watch  - decode one channel on four threads: the DSP thread resamples (40 -> 27 MS/s), the front-end thread
+//   watch  - decode one channel on five threads: the DSP thread resamples (40 -> 27 MS/s), the front-end thread
 //            (pinned to the fastest core) finds and corrects each symbol, the equalizer thread turns the symbols
-//            into each frame's picture stream, the decode thread runs the block decoder (picture stream -> RGBX
-//            frame, to the FrameSink). No single core keeps up with the whole decoder, and a Quest 3S core held at
-//            1.65 GHz not with the front end and equalizer together (native/README.md).
+//            into each frame's picture stream, the decode thread and its helper share the rows of the block
+//            decoder (picture stream -> RGBX frame, to the FrameSink). No single core keeps up with the whole
+//            decoder, and a Quest 3S core held at 1.65 GHz not with the front end and equalizer together
+//            (native/README.md).
 // The Receiver's sink only copies banks into a queue (wifi-sdr rule); everything else runs on the DSP thread.
 // Always 40 MS/s. The gain follows the signal level during a watch (rules.h GainControl) unless set_gain fixes it.
 #pragma once
@@ -152,7 +153,7 @@ private:
   std::atomic<uint64_t> _edropped{0};
   double _eload = 0;  // under _m
 
-  // decode thread: picture streams from the front end, one per frame
+  // decode thread (and the helper it starts): picture streams from the front end, one per frame
   static constexpr size_t kDecodeQueue = 4;
   std::thread _decoder;
   std::mutex _dqm;
@@ -160,7 +161,7 @@ private:
   std::deque<std::vector<uint8_t>> _dq;
   std::vector<std::vector<uint8_t>> _dpool;
   std::atomic<uint64_t> _ddropped{0}, _decoded{0};
-  double _dload = 0;  // under _m
+  double _dload = 0;  // under _m: the decode thread's share of time on frames (the helper is busy about as long)
 
   // DSP-thread state
   uint64_t _epoch_seen = ~0ull;

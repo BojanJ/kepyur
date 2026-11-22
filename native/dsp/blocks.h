@@ -19,5 +19,8 @@ void chroma_coefficients(const uint8_t bits[36], int32_t out[64]);
 // prof (optional): seconds spent in the blocks (parse + inverse DCT) and in the colour conversion are added to it.
 struct Profile;
 void decode_frame(const uint8_t *cells, size_t n_cells, uint8_t *rgbx, Profile *prof = nullptr);
+// The same for picture rows row0 <= r < row1 only (8 lines each, ROWS in a frame). Rows do not depend on each
+// other: threads may decode different rows of one frame at the same time.
+void decode_rows(const uint8_t *cells, size_t n_cells, uint8_t *rgbx, int row0, int row1, Profile *prof = nullptr);
 
 }  // namespace hdz
