@@ -17,6 +17,12 @@ using cf = std::complex<float>;
 constexpr double FS = 27e6, SP = FS / N;  // sample rate, carrier spacing
 constexpr int ACQ_SYMS = 200;             // symbols cp_start averages (ofdm.symbols)
 constexpr int SEARCH_SYMS = 64;           // symbols whose power lines the band up with the mask
+constexpr int HOLD = 512;                 // symbols (20 ms) without pilot coherence before the lock is given up
+constexpr int LONG_EVERY = 7;             // frames are FRAME symbols apart and every 7th FRAME + 1 (60.00 Hz)
+constexpr int CYCLE = LONG_EVERY * FRAME + 1;      // symbols in 7 frames
+constexpr unsigned ANY_CYCLE = (1u << LONG_EVERY) - 1;  // FrontEnd::cycle_ with nothing known
+constexpr int FLY_MAX = 30;               // frames (0.5 s) started on schedule without their header being seen
+constexpr float BAD_SYM = 0.016f;         // constellation error (-18 dB) of a symbol that is noise: -16 dB, a good one -23
 constexpr double KP = 0.1, KI = 0.0025, KF = 0.02;  // timing (proportional, integral) and carrier loop gains
 
 constexpr int carrier(int j) { return j - 513; }  // ofdm.K
@@ -162,35 +168,43 @@ void FrontEnd::run(const FrameFn &on_frame) {
   }
 }
 
-// ofdm.cp_start over 200 symbols, then ofdm.symbols' whole-carrier search. True when locked.
-bool FrontEnd::acquire() {
-  const uint64_t need = uint64_t(ACQ_SYMS) * T + N + CP;
-  if (ny_ > RING / 2 && acq_from_ < ny_ - RING / 2) acq_from_ = ny_ - RING / 2;  // stale: start from recent samples
-  if (ny_ < acq_from_ + need) return false;
-  const uint64_t a = acq_from_;
-  // a re-lock is one block's work 20 times over when done sample by sample in double (a fade asks for many in a row
-  // and the Quest's front end then falls behind): float sums over the ring's straight runs, symbol by symbol
+// ofdm.cp_start: where in a symbol period the cyclic prefix starts, from `syms` symbols of samples at `a` on
+// (every sample against the one N later, summed per place in the period; the prefix is the 32 places that agree).
+// False when there is no such place. best_w's angle is the carrier's offset within a carrier spacing.
+bool FrontEnd::cp_start(uint64_t a, int syms, int &best_i, std::complex<double> &best_w) const {
+  // sample by sample in double this was one block's work 20 times over for a re-lock (a fade asks for many in a
+  // row and the Quest's front end then fell behind): float sums over the ring's straight runs, symbol by symbol
   float fr[T] = {}, fi[T] = {};
-  double power = 0;  // of the same 200 symbols
-  for (int s = 0; s < ACQ_SYMS; s++)
+  double power = 0;  // of the same symbols
+  for (int s = 0; s < syms; s++)
     for (int n = 0; n < T;) {
       const uint64_t i = (a + uint64_t(s) * T + n) & (RING - 1), j = (i + N) & (RING - 1);
       const int len = int(std::min<uint64_t>(T - n, RING - std::max(i, j)));
       power += corr_add(reinterpret_cast<const float *>(&ring_[i]), reinterpret_cast<const float *>(&ring_[j]), fr + n, fi + n, len);
       n += len;
     }
-  power /= double(ACQ_SYMS) * T;
+  power /= double(syms) * T;
   std::complex<double> f[T];
   for (int n = 0; n < T; n++) f[n] = {fr[n], fi[n]};
-  std::complex<double> w = 0, best_w = 0;
-  int best_i = 0;
+  std::complex<double> w = 0;
+  best_w = 0, best_i = 0;
   for (int m = 0; m < CP; m++) w += f[m];
   for (int i = 0; i < T; i++) {
     if (std::abs(w) > std::abs(best_w)) best_w = w, best_i = i;
     w += f[(i + CP) % T] - f[i];
   }
-  const double metric = std::abs(best_w) / (CP * ACQ_SYMS * power + 1e-30);
-  if (metric < 0.5) {  // no cyclic prefix: not an HDZero signal (at this offset)
+  return std::abs(best_w) >= 0.5 * (CP * syms * power + 1e-30);
+}
+
+// cp_start over 200 symbols, then ofdm.symbols' whole-carrier search. True when locked.
+bool FrontEnd::acquire() {
+  const uint64_t need = uint64_t(ACQ_SYMS) * T + N + CP;
+  if (ny_ > RING / 2 && acq_from_ < ny_ - RING / 2) acq_from_ = ny_ - RING / 2;  // stale: start from recent samples
+  if (ny_ < acq_from_ + need) return false;
+  const uint64_t a = acq_from_;
+  std::complex<double> best_w;
+  int best_i;
+  if (!cp_start(a, ACQ_SYMS, best_i, best_w)) {  // no cyclic prefix: not an HDZero signal (at this offset)
     acq_from_ += uint64_t(ACQ_SYMS / 2) * T;
     return false;
   }
@@ -243,6 +257,7 @@ void FrontEnd::eq_event(EqIn::Kind k) {
 void FrontEnd::eq_apply(EqIn::Kind k) {
   if (k == EqIn::Unlock && in_frame_) dropped_++;
   in_frame_ = false, special_run_ = 0;
+  have_start_ = false, cycle_ = ANY_CYCLE, fly_ = 0;
   if (k == EqIn::Lock) sym_out_ = 0;
   dl_.reset();
 }
@@ -323,8 +338,26 @@ void FrontEnd::track(const FrameFn &on_frame) {
     }
     const float g1 = (24 * ska - sk * sa) / (24 * skk - sk * sk), c1 = (sa - g1 * sk) / 24;
     const double c = double(c0) + c1, g = double(g0) + g1;
-    bad_ = coherence < 0.5 ? bad_ + 1 : 0;
-    if (bad_ >= 8) {
+    // The pilots lose coherence with their running reference in two ways. In flight the channel changes faster than
+    // the reference follows, or fades (3 to 4 times a second on a Quest; unlocking there cost the frame, 200 symbols
+    // of re-lock and the next frame): the symbols still sit where the window is, so the loops hold and the symbols
+    // go on to the equalizer. Or samples went missing and the window is off the symbols: lock again at once. The
+    // cyclic prefix tells which, whatever the channel: after 8 such symbols, and every 64 while it cannot (no
+    // signal), where it puts the symbols' start. HOLD symbols without an answer is a lost signal.
+    const bool good = coherence >= 0.5f, was_good = bad_ == 0;
+    bad_ = good ? 0 : bad_ + 1;
+    if (bad_ >= 8 && bad_ % 64 == 8) {
+      std::complex<double> cw;
+      int at;
+      if (cp_start(uint64_t(sym_t_) - 8 * T, 8, at, cw)) {
+        if (std::min(at, T - at) > 8) {  // the symbols start somewhere else
+          unlock();
+          return;
+        }
+        have_ref_ = false;  // in place: the next symbol's pilots are the reference (bad_ stays: no carrier step from it)
+      }
+    }
+    if (bad_ >= HOLD) {
       unlock();
       return;
     }
@@ -337,15 +370,16 @@ void FrontEnd::track(const FrameFn &on_frame) {
       turn_to(&tr_[N - lo], &ti_[N - lo], cr_.data(), ci_.data(), o, lo);
       turn_to(tr_.data(), ti_.data(), &cr_[lo], &ci_[lo], o + 2 * lo, nb - lo);
     }
-    for (int i = 0; i < 24; i++) pref_[i] += (e[LAY.pil[i]] - pref_[i]) * (1.0f / 64);
+    if (good)
+      for (int i = 0; i < 24; i++) pref_[i] += (e[LAY.pil[i]] - pref_[i]) * (1.0f / 64);
 
     // the transmitter's centre sits one carrier above ours (ofdm.K), so the pilots turn by 2 pi x (window advance)
     // / N per symbol even with the carrier exact: only what is left over is a carrier error
-    if (sym_in_ > 0) cfo_ += KF * wrap(c - last_c_ - 2 * M_PI * (w - last_w_) / N) / (2 * M_PI) * FS / T;
-    last_c_ = c, last_w_ = w;
+    if (sym_in_ > 0 && good && was_good) cfo_ += KF * wrap(c - last_c_ - 2 * M_PI * (w - last_w_) / N) / (2 * M_PI) * FS / T;
+    if (good) last_c_ = c, last_w_ = w;
 
     // window timing loop: slope g = 2 pi delta / N, the window is delta samples late
-    const double delta = g * N / (2 * M_PI);
+    const double delta = good ? g * N / (2 * M_PI) : 0;
     drift_ -= KI * delta;  // late = the symbols come sooner than we predict
     sym_t_ += T + drift_ - KP * delta;
     // ofdm.pilot_phase (the quarter of the comb whose median power is largest), as a vote only: the scattered
@@ -364,7 +398,8 @@ void FrontEnd::track(const FrameFn &on_frame) {
       if (med > best) best = med, meas = b;
     }
     const int off = int((meas + sym_in_) % 4);  // phase = (offset - symbol) mod 4
-    for (int o = 0; o < 4; o++) ph_votes_[o] = ph_votes_[o] * 0.98f + (o == off);
+    if (good)
+      for (int o = 0; o < 4; o++) ph_votes_[o] = ph_votes_[o] * 0.98f + (o == off);
     const int best_off = int(std::max_element(ph_votes_, ph_votes_ + 4) - ph_votes_);
     const int ph = int(((best_off - int(sym_in_ % 4)) % 4 + 4) % 4);
     win_ph_[sym_in_ % avg_] = uint8_t(ph);
@@ -524,14 +559,30 @@ bool FrontEnd::equalize_symbol(const cf *band, int ph, const float *h2r, const f
 
   // frames: ofdm.frame_starts (a run of 13 QPSK-like symbols, the frame starts 3 before it), then the picture
   // symbols' cells, thumb.picture_symbols / stream_bits
+  // A fade, or an input too strong, can take a header and leave the picture symbols after it. The frames come
+  // FRAME symbols apart and every 7th FRAME + 1. cycle_ holds the places in that cycle of 7 the current frame can
+  // still have (a bit each; the long gap follows place 6): every header seen strikes those that do not fit the
+  // symbols since the last start. With one place left the next frame is started on schedule when its header does
+  // not show, for FLY_MAX frames in a row at most.
   special_run_ = special ? special_run_ + 1 : 0;
-  if (special_run_ == 13 && s >= 15) {
+  const bool seen = special_run_ == 13 && s >= 15, known = (cycle_ & (cycle_ - 1)) == 0;
+  const bool due = !seen && known && fly_ < FLY_MAX && s == frame_start_ + FRAME + (cycle_ == 1 << (LONG_EVERY - 1)) + 15;
+  if (seen || due) {
+    const uint64_t start = s - 15, gap = have_start_ ? start - frame_start_ : 0;
+    const int n = int((gap * LONG_EVERY + CYCLE / 2) / CYCLE), longs = int(gap) - n * FRAME;  // frames, long gaps passed
+    unsigned next = 0;
+    for (int c = 0; c < LONG_EVERY; c++)
+      if ((cycle_ >> c & 1) && (c + n) / LONG_EVERY == longs) next |= 1u << (c + n) % LONG_EVERY;
+    cycle_ = have_start_ && gap < 64 * CYCLE && next ? next : ANY_CYCLE;
+    fly_ = due ? fly_ + 1 : 0;
+    frame_sched_ = due, frame_syms_ = frame_bad_ = 0;
     if (in_frame_) dropped_++;
-    in_frame_ = true;
-    frame_start_ = s - 15;
+    in_frame_ = true, have_start_ = true;
+    frame_start_ = start;
     n_cells_ = 0;
   }
   if (!in_frame_ || s < frame_start_ + 17) return false;
+  frame_syms_++, frame_bad_ += err > BAD_SYM * na;
   if (picture) {
     // decisions (ofdm.decide) as the four stream bits of thumb.stream_bits, XORed with the pattern, for every
     // carrier (no branches: vectorises); then this phase's data cells of them, from the highest carrier down
@@ -551,6 +602,10 @@ bool FrontEnd::equalize_symbol(const cf *band, int ph, const float *h2r, const f
   }
   if (s != frame_start_ + FRAME - 1) return false;
   in_frame_ = false;
+  if (frame_sched_ && 2 * frame_bad_ > frame_syms_) {  // started without a header and mostly noise (an input too strong
+    dropped_++;                                         // gives whole frames of it): the last picture stays instead
+    return false;
+  }
   frames_++;
   return true;
 }

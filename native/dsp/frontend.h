@@ -64,6 +64,7 @@ class FrontEnd {
   using cf = std::complex<float>;
   void run(const FrameFn &on_frame);
   bool acquire();
+  bool cp_start(uint64_t a, int syms, int &best_i, std::complex<double> &best_w) const;
   void track(const FrameFn &on_frame);
   double fft_symbol(double start);
   void equalize_out(const FrameFn &on_frame);
@@ -121,6 +122,11 @@ class FrontEnd {
   uint64_t sym_out_ = 0;         // index of the next symbol equalize_symbol handles
   bool in_frame_ = false;
   uint64_t frame_start_ = 0;
+  bool have_start_ = false;  // frame_start_ is of this lock
+  unsigned cycle_ = 0x7f;    // the places in the cycle of 7 frames this frame can have, a bit each (equalize_symbol)
+  int fly_ = 0;              // frames in a row started on schedule, their header not seen
+  bool frame_sched_ = false;             // this frame was started on schedule
+  int frame_syms_ = 0, frame_bad_ = 0;  // its picture symbols so far, and those that are noise
   uint64_t last_start_ = 0;
   bool seen_start_ = false;
   std::vector<uint8_t> cells_;

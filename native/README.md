@@ -234,6 +234,37 @@ unlock it again.
 - Not measured: on the Quest itself (it was offline on adb). Not done: `track` still unlocks after 8 symbols
   (0.3 ms) without pilot coherence; holding the timing through a short fade would avoid the re-lock altogether.
 
+Round 22 (2026-11-22) is for flight. With round 21 flown the front end kept up, but the picture was not smooth:
+52 fps on average, 3 frames a second counted dropped and as many missing uncounted. Three 4 s captures taken by
+the app in that flight (`logs/20261122-1954-quest3s-flight-captures`, R2, offset 0) show why, offline:
+
+- `rec-195339`, normal (gain 10 dB): 239 of 240 frames. Nothing to fix.
+- `rec-195444`, rough (gain 22–34 dB, 47 fps live): 195 frames, 18 unlocks. The in-band power moves by 19 dB
+  within 100 ms but stays 17 dB over the noise, and nothing else transmits in the 40 MHz: the channel changes
+  faster than the continual pilots' reference (64 symbols) follows, `track` saw 8 symbols without coherence
+  and unlocked. Each unlock cost the frame, 200 symbols of re-lock and the next frame.
+- `rec-195404`, near (gain 0 dB, level 430–870, 14 fps live): 72 frames, no unlock, the data link whole. The
+  receiver compresses (peaks stop at about 1250 of 2047 from 300 rms up) and the frame headers are not seen.
+
+What changed:
+
+- `track` holds through symbols without pilot coherence (loops frozen, symbols still to the equalizer) and asks
+  the cyclic prefix after 8 of them, and every 64 while it has no answer, where the symbols start
+  (`cp_start`, 8 symbols): in place within 8 samples = the channel changed, the next symbol's pilots become the
+  reference; elsewhere = samples went missing, unlock at once as before; no prefix for 512 symbols (20 ms) =
+  unlock.
+- `equalize_symbol` knows the frame schedule (426 symbols, every 7th frame 427: learned from the gaps between
+  headers seen) and starts a frame on schedule when its header does not show, 30 frames in a row at most. Such
+  a frame is delivered unless more than half its picture symbols are noise (constellation error over −18 dB;
+  an input too strong gives whole frames of it).
+- Frames, data-link packets with both checksums right (before → now): rough 195, 620 → **222**, 684; near
+  72, 688 → 89, 687; normal 239, 797 unchanged. The frames gained carry bands of wrong blocks where the fade was.
+  `phone-124122` (evm −7 dB) 66 → 60. Picture streams of the bench recordings and of `loop` (seams) as in
+  round 21 (0–9 bytes apart), `ctest -L hdz` passes; `hdz_queue` × 12 on the rough capture: one block over
+  1 ms (the first lock), deepest queue 104 of 256.
+- Not done: the near case wants less gain than IGI 0x50 gives (untried above 0x50), or the frames shown with
+  their compression. Not measured: any of this on the Quest.
+
 ## Radio: hdz_live and hdz_sim
 
 ```
