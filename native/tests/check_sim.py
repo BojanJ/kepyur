@@ -64,6 +64,14 @@ def main():
           'jam at 3 s: 1 reopen (%s), streaming and locked again, %.0f fps, %d frames'
           % (st['reopens'], v['fps'], len(out) // FRAME), st)
 
+    # a bad spell: the five opens after the jam jam at once too. The radio must not stop (it once did after three
+    # reopens without a bank, and only a replug brought the picture back) but go on, slower, until a stream holds
+    st, out, _ = run(sim, 'r1-g12.cs16', ['--watch', '5658', '--frames'], 34, HDZ_SIM_JAM_S='2', HDZ_SIM_JAM_OPENS='5')
+    v = st['video']
+    check(st['reopens'] == 6 and st['rx_state'] == 'streaming' and v['locked'] and v['fps'] >= 50,
+          'jam at 2 s, then 5 opens that jam: 6 reopens (%s), streaming and locked again, %.0f fps'
+          % (st['reopens'], v['fps']), st)
+
     # the data link through the radio's threads: a VTX on a drone (weak: the picture is broken), Betaflight's OSD
     st, _, _ = run(sim, 'osd-kepyur-g33-4s.cs16', ['--watch', '5658'], 8)
     k = st['link']

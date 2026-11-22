@@ -3,7 +3,7 @@
 // from it shows only noise. Bank pacing is real time. Env: HDZ_SIM_FILE (.cs16, 40 MS/s), HDZ_SIM_CENTRE (Hz, the
 // recording's hardware centre; default 5660e6, R1 as spike/rec records it), HDZ_SIM_JAM_S (seconds after the first
 // start at which the stream jams as the chip's send path does on a Quest 3S: no more banks, restarts that fail,
-// then Error; a new open() streams again).
+// then Error; a new open() streams again), HDZ_SIM_JAM_OPENS (that many opens after the jam jam at once too).
 #include <chrono>
 #include <cmath>
 #include <complex>
@@ -39,6 +39,7 @@ struct Sim {
 };
 Sim *g_sim = nullptr;
 bool g_jammed = false;  // HDZ_SIM_JAM_S has happened
+int g_jam_opens = std::getenv("HDZ_SIM_JAM_OPENS") ? std::atoi(std::getenv("HDZ_SIM_JAM_OPENS")) : 0;  // still to jam
 }  // namespace
 
 Receiver::Receiver(Logger_t log) : _log(std::move(log)) {}
@@ -126,9 +127,11 @@ void Receiver::worker() {
   BankMeta m;
   bool first = true;
   const char *jam = std::getenv("HDZ_SIM_JAM_S");
-  const auto t_jam = std::chrono::steady_clock::now() + std::chrono::duration<double>(jam ? std::atof(jam) : 0);
+  const bool again = g_jammed && g_jam_opens > 0;  // this open jams before its first bank
+  const auto t_jam = std::chrono::steady_clock::now() + std::chrono::duration<double>(jam && !again ? std::atof(jam) : 0);
   while (_active) {
-    if (jam && !g_jammed && std::chrono::steady_clock::now() >= t_jam) {
+    if (jam && (!g_jammed || again) && std::chrono::steady_clock::now() >= t_jam) {
+      g_jam_opens -= again;
       g_jammed = true;
       for (int n = 1; n <= 5 && _active; n++) {  // receiver.cpp: five faults in a row, then it gives up
         std::this_thread::sleep_for(std::chrono::milliseconds(n == 1 ? 200 : 400));

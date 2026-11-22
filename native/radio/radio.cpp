@@ -301,10 +301,17 @@ void Radio::dsp_loop() {
       if (_stop) break;
       const wsdr::RxStatus rs = _rx->status();
       if (!note_faults(rs) && rs.running) continue;
-      // a restart got nothing, or the receiver gave up: the jam above (or the adapter is gone, and reopen fails)
+      // a restart got nothing, or the receiver gave up: the jam above (or the adapter is gone, and reopen fails).
+      // A Quest 3S has spells where every reopened stream jams again for minutes: stopping there left a dead
+      // receiver until a replug, so it goes on for as long as the adapter opens, slower after three with no bank.
       reopens_in_a_row = _banks == reopen_banks ? reopens_in_a_row + 1 : 1;
       KP_LOGW("radio: stream jammed (%s): reopening the adapter", rs.last_fault.c_str());
-      if (reopens_in_a_row > 3 || !reopen()) {
+      if (reopens_in_a_row > 3) {
+        std::unique_lock<std::mutex> l(_qm);
+        _qcv.wait_for(l, std::chrono::seconds(std::min(reopens_in_a_row - 3, 5)), [&] { return _stop.load(); });
+        if (_stop) break;
+      }
+      if (!reopen()) {
         KP_LOGE("radio: receiver stopped: %s", rs.last_fault.c_str());
         break;
       }
