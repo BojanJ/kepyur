@@ -493,6 +493,20 @@ antennas, a silent B, any chunking, a B file that ends early.
 
 One antenna costs what it did (r1-g12 `--bench`, sync + FFT 0.109 s before and after).
 
+**What the second antenna costs (this PC, `ab-r2-move-g30` 5–10 s, best of 3):**
+
+| stage | one antenna | two | × |
+|---|---|---|---|
+| resample (`--bench`) | 0.623 s | 1.235 s | 1.98 |
+| sync + FFT (`--bench`) | 0.274 s | 0.469 s | 1.71 |
+| equalize + demap (`--bench`) | 0.440 s | 0.712 s | 1.62 |
+| front-end thread's load, `hdz_queue` at scale 1 / 8 | 8 % / 61 % | 13 % / 101 %, 15 963 of 48 828 blocks dropped | 1.66 |
+
+`hdz_queue REC.cs16 0 SCALE REC-b.cs16` replays the radio's front-end queue with both antennas. Against the Quest's
+loads at 1.65 GHz (round 22 flight: resample 55–60 %, front end 58–68 %, equalize ~35 %) that is a second resample
+thread at 55–60 %, the equalizer at ~57 %, and **the front-end thread at 96–113 %: with both FFTs on that thread
+two antennas do not fit a Quest core.** Not measured on the Quest itself.
+
 ## How the front end works
 
 - `Resampler`: mix the carrier to 0 Hz (an oscillator table, rebuilt from the exact phase every 4096 inputs),
