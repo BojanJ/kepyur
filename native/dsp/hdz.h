@@ -22,6 +22,7 @@ namespace hdz {
 struct DecoderOptions {  // outside Decoder: GCC rejects `= {}` of a nested struct with member initializers
   double offset_hz = -1.98e6;  // where the carrier sits in the input
   int avg_cycles = 8;          // scattered-pilot cycles the channel estimate averages
+  int antennas = 1;            // 2: push takes the second antenna's samples too (FrontEnd)
 };
 
 class Decoder {
@@ -31,7 +32,7 @@ class Decoder {
   explicit Decoder(Options o = {});
   Decoder(const Decoder &) = delete;  // the front end's callback points at this object: hold it by pointer
   Decoder &operator=(const Decoder &) = delete;
-  void push(const int16_t *iq, size_t pairs, const FrameFn &on_frame);
+  void push(const int16_t *iq, size_t pairs, const FrameFn &on_frame, const int16_t *iq_b = nullptr);
   Status status() const { return fe_.status(); }
   const Osd &osd() const { return fe_.osd(); }  // the data link's state (same thread as push)
   Profile profile() const;  // seconds per stage so far

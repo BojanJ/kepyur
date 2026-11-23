@@ -35,7 +35,7 @@ that are not built here.
 ## hdz_replay
 
 ```
-hdz_replay REC.cs16 [--offset HZ] [--start S] [--seconds S] [--avg N] [--chunk PAIRS] [--osd] [--frames | --bits OUT]
+hdz_replay REC.cs16 [--b REC-b.cs16] [--offset HZ] [--start S] [--seconds S] [--avg N] [--chunk PAIRS] [--osd] [--frames | --bits OUT]
 hdz_replay --from-bits CELLS_FILE [--frame N]
 hdz_replay --coef-from-bits CELLS_FILE FRAME OUT_PREFIX
 ```
@@ -43,7 +43,8 @@ hdz_replay --coef-from-bits CELLS_FILE FRAME OUT_PREFIX
 | flag | |
 |---|---|
 | `--offset HZ` | where the carrier sits in the recording (default −1.98e6, R1 tuned 5660 MHz) |
-| `--start S`, `--seconds S` | part of the recording to decode |
+| `--b REC-b.cs16` | the second antenna's recording (the adapter's path B, as `wsdr_probe --dma 4 --path ab` writes it): both are decoded together, see "Two antennas" |
+| `--start S`, `--seconds S` | part of the recording to decode (also with `--bench`) |
 | `--avg N` | scattered-pilot cycles (4 symbols each) the channel estimate averages, centred (default 8) |
 | `--chunk PAIRS` | IQ pairs per `push` (default 65536) |
 | `--frames` | RGBX frames to stdout, the text to stderr; while no frame comes (lock lost, VTX off) the last good one is repeated every 1/60 s of input, so a clip keeps real time |
@@ -459,6 +460,38 @@ Cost: equalize + demap 0.145 → 0.175 s for 2 s of signal on the PC (the Viterb
 On the Quest 3S (2026-11-22, `logs/*quest3s-osd`) the overlay drew the name, voltage and timer (30 × 16, before the
 goggles' layout went in; that layout has not been seen on a device). Not tried: a 50 × 18 or 53 × 20 screen from a
 real FC (the layouts are the firmware's and the goggles'); the Betaflight font only, whatever FC the status names.
+
+## Two antennas (2026-11-24)
+
+The RTL8812BU sends both of its antennas (path A, path B) in every sample word; one antenna is what everything
+above uses. `FrontEnd(offset, avg, 2)` / `hdz_replay --b` decode the two together:
+
+- `AntennaPrep` (resample.h): B delayed by 6 samples (it leads A by 5.9, wifi-sdr FINDINGS) and the DC taken out of
+  both. B's DC is ~21 LSB against A's 2.4, 12 dB over one carrier; on a channel tuned without a shift (R2) it fills
+  the empty centre and antenna B alone never locks.
+- Both antennas hear the same transmitter through the same receiver clock, so timing, carrier and pilot phase are
+  common: one set of loops, driven by the sum of both antennas' prefix correlation and continual pilots (each pilot
+  over its own antenna's reference). A second resampler, ring, FFT and channel window for B.
+- The equalizer finds each antenna's channel from its own scattered pilots, equalizes each, and averages the two
+  per carrier weighted by |h|² / noise (maximal-ratio combining). The noise is each antenna's power on the empty
+  centre carriers. A channel from squared pilots has a sign of its own: B's sign against A's, per band half, is
+  the one that makes the two equalized halves agree.
+
+Recordings of 2026-11-24 (T4U on the PC, R2, gain 30, VTX 3 m away behind things; `spike/rec/ab-r2-*`), frames
+decoded, `--offset 0`:
+
+| | antenna A | antenna B (DC removed) | both |
+|---|---|---|---|
+| `ab-r2-bench-g30`, VTX still, `--start 2 --seconds 4` (240 frames) | 0, EVM −7.9 dB | 231, −13.2 dB | **238**, −16.3 dB, 0 dropped |
+| `ab-r2-move-g30`, VTX carried by hand, `--start 5 --seconds 5` (300 frames) | 119, −15.4 dB | 98, −15.1 dB | **206**, −16.0 dB |
+
+On the still take B is the better antenna by 8 dB but weak at the low band edge, where A is strong; A has a hole
+mid-band. Combining with one weight in front of the resampler gains nothing there (228 frames: the best weight is
+all B). Seconds 0–4 of the moving take are overload on both antennas (level 530–790 at gain 30), which no
+combining helps. ctest `antennas` (`tests/check_antennas.py`) holds these numbers and: the same samples on both
+antennas, a silent B, any chunking, a B file that ends early.
+
+One antenna costs what it did (r1-g12 `--bench`, sync + FFT 0.109 s before and after).
 
 ## How the front end works
 

@@ -51,6 +51,7 @@ add_test(NAME overload COMMAND hdz_overload ${HDZ_ROOT}/spike/out/stress/loop.cs
 add_executable(hdz_queue tools/hdz_queue.cpp)  # the radio's front-end queue replayed on a recording (README)
 target_link_libraries(hdz_queue PRIVATE hdz_dsp)
 target_compile_options(hdz_queue PRIVATE -O2 -Wall -Wextra)
+add_test(NAME antennas COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_antennas.py ${CMAKE_BINARY_DIR}/hdz_replay)
 add_test(NAME pipe COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_frontend.py --pipe ${CMAKE_BINARY_DIR}/hdz_replay)
 endif()
 

@@ -28,6 +28,7 @@ struct Profile {
 
 // One symbol as the equalizer takes it (FrontEnd::push_sync -> FrontEnd::equalize): the band, the scattered pilots'
 // sums over the channel window around it, the pilot phase. Or a lock / unlock, in order with the symbols.
+// With two antennas the second one's band and sums as well (the fields after `band`; unset with one).
 struct EqIn {
   enum Kind : uint8_t { Symbol, Lock, Unlock };
   static constexpr int NB = 889, NC = 112;  // carriers -444 .. 444, comb carriers
@@ -35,25 +36,32 @@ struct EqIn {
   uint8_t ph;
   float h2r[NC], h2i[NC], cnt[NC];
   std::complex<float> band[NB];
-  EqIn() {}  // nothing zeroed: 8.5 kB, 25 600 a second
+  uint8_t ants;    // 1 or 2 (Symbol only)
+  float noise[2];  // per antenna: power on the empty centre carriers, a running mean
+  float h2r_b[NC], h2i_b[NC];
+  std::complex<float> band_b[NB];
+  EqIn() {}  // nothing zeroed: 8.5 kB (17 kB with two antennas), 25 600 a second
 };
 
 class FrontEnd {
  public:
   using FrameFn = std::function<void(const uint8_t *cells, size_t n_cells)>;
   // offset_hz: where the carrier sits in the input; avg_cycles: scattered-pilot cycles (4 symbols each) the
-  // channel estimate averages, centred on the symbol it equalizes.
-  explicit FrontEnd(double offset_hz = -1.98e6, int avg_cycles = 8);
+  // channel estimate averages, centred on the symbol it equalizes. antennas: 1, or 2 for the adapter's two paths
+  // combined carrier by carrier (every push then takes the second antenna's samples too, as AntennaPrep leaves
+  // them: same count, lined up with the first's).
+  explicit FrontEnd(double offset_hz = -1.98e6, int avg_cycles = 8, int antennas = 1);
   // on_frame gets one byte per cell (thumb.stream_bits, XOR pattern applied), only for frames whose preamble and
   // whole picture were received while locked.
-  void push(const int16_t *iq, size_t pairs, const FrameFn &on_frame);
+  void push(const int16_t *iq, size_t pairs, const FrameFn &on_frame, const int16_t *iq_b = nullptr);
   // The same after the resampler: 27 MS/s samples with the carrier at 0 Hz, as Resampler::process writes them (so
   // the resampler can run on another thread). A front end fed only this way never uses its own resampler.
-  void push_resampled(const std::complex<float> *y, size_t n, const FrameFn &on_frame);
+  void push_resampled(const std::complex<float> *y, size_t n, const FrameFn &on_frame, const std::complex<float> *y_b = nullptr);
   // push_resampled's two halves, for two threads: push_sync does everything up to the channel window and appends
   // each symbol to `out` instead of equalizing it; equalize takes them in the same order (on one other thread) and
   // gives the frames. A front end fed by push_sync is only ever fed that way; status() belongs to push_sync's thread.
-  void push_sync(const std::complex<float> *y, size_t n, std::vector<EqIn> &out);
+  void push_sync(const std::complex<float> *y, size_t n, std::vector<EqIn> &out, const std::complex<float> *y_b = nullptr);
+  int antennas() const { return ants_; }
   void equalize(const EqIn &in, const FrameFn &on_frame);
   Status status() const;
   // The data link's state. Belongs to the equalizer's side (push, push_resampled or equalize's thread).
@@ -68,12 +76,15 @@ class FrontEnd {
   void track(const FrameFn &on_frame);
   double fft_symbol(double start);
   void equalize_out(const FrameFn &on_frame);
-  // true when it completed a frame
-  bool equalize_symbol(const cf *band, int ph, const float *h2r, const float *h2i, const float *cnt);
+  // true when it completed a frame. sec: the second antenna's band and sums and both antennas' noise, or null
+  struct SecondIn {
+    const cf *band;
+    const float *h2r, *h2i, *noise;
+  };
+  bool equalize_symbol(const cf *band, int ph, const float *h2r, const float *h2i, const float *cnt, const SecondIn *sec);
   void eq_event(EqIn::Kind k);  // sync side: a lock or an unlock, to the equalizer in order with the symbols
   void eq_apply(EqIn::Kind k);
   void unlock();
-  cf at(uint64_t a) const { return ring_[a & (RING - 1)]; }
 
   static constexpr uint64_t RING = 1 << 19;  // 27 MS/s samples kept: 19 ms, more than the 200 symbols acquire reads
   static constexpr int BACK = 8;             // the FFT window starts this many samples inside the prefix
@@ -81,8 +92,9 @@ class FrontEnd {
 
   const double offset_hz_;
   const int avg_;                // symbols in the channel window (4 x avg_cycles)
-  Resampler rs_;
-  std::vector<cf> rs_out_, ring_;
+  const int ants_;               // antennas: per-antenna state below is [antenna]
+  Resampler rs_, rs_b_;
+  std::vector<cf> rs_out_, rs_out_b_, ring_[2];
   uint64_t ny_ = 0;              // 27 MS/s samples received
   uint64_t acq_from_ = 0;        // where the next acquisition attempt reads from
 
@@ -95,19 +107,20 @@ class FrontEnd {
   double nco_at_ = 0;
   double last_c_ = 0, last_w_ = 0;
   bool have_ref_ = false;
-  std::vector<cf> pref_;         // continual pilots' reference (24)
+  std::vector<cf> pref_[2];      // continual pilots' reference (24)
   int bad_ = 0;                  // symbols in a row with incoherent pilots
   uint64_t sym_in_ = 0;          // symbols taken in since lock
 
   // channel window: E of the last avg_ symbols after phase and slope correction, and the sums of E^2 over the
   // scattered pilots in it
-  std::vector<cf> win_;          // avg_ x N
+  std::vector<cf> win_[2];       // avg_ x N
   std::vector<uint8_t> win_ph_;  // pilot phase per symbol
   float ph_votes_[4] = {};       // votes for the pilot cycle's offset
-  std::vector<std::complex<double>> h2_sum_;
+  std::vector<std::complex<double>> h2_sum_[2];
   std::vector<int> h2_cnt_;
+  float noise_[2] = {};          // power on the empty centre carriers, a running mean (two antennas only)
   std::vector<cf> fft_buf_, eq_;
-  std::vector<float> fr_, fi_, tr_, ti_;  // one symbol, real and imaginary parts apart: before and after the FFT
+  std::vector<float> fr_, fi_, tr_[2], ti_[2];  // one symbol, real and imaginary parts apart: before and after the FFT
   std::vector<float> cr_, ci_;            // a ramp of rotations
   std::vector<double> pow_bins_;
   double pow_avg_ = 0;           // mean data power after the channel, running

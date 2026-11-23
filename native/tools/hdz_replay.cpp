@@ -77,7 +77,7 @@ int from_bits(const char *cells_file, long only) {
 }
 
 struct Args {
-  const char *rec = nullptr, *bits = nullptr;
+  const char *rec = nullptr, *bits = nullptr, *b = nullptr;  // b: the second antenna's recording
   double offset = -1.98e6, start = 0, seconds = 1e30;
   int avg = 8;
   size_t chunk = 65536;
@@ -105,11 +105,16 @@ int replay(const Args &a) {
   FILE *in = std::fopen(a.rec, "rb");
   if (!in) die("cannot open ", a.rec);
   if (a.start > 0 && std::fseek(in,long(a.start * 40e6) * 4, SEEK_SET) != 0) die("cannot seek in ", a.rec);
+  FILE *in_b = a.b ? std::fopen(a.b, "rb") : nullptr;
+  if (a.b && !in_b) die("cannot open ", a.b);
+  if (in_b && a.start > 0 && std::fseek(in_b, long(a.start * 40e6) * 4, SEEK_SET) != 0) die("cannot seek in ", a.b);
   FILE *bits = a.bits ? std::fopen(a.bits, "wb") : nullptr;
   if (a.bits && !bits) die("cannot write ", a.bits);
-  hdz::FrontEnd fe(a.offset, a.avg);  // --bits: the front end alone
-  hdz::Decoder dec({a.offset, a.avg});
-  std::vector<int16_t> buf(2 * a.chunk);
+  const int ants = a.b ? 2 : 1;
+  hdz::FrontEnd fe(a.offset, a.avg, ants);  // --bits: the front end alone
+  hdz::Decoder dec({a.offset, a.avg, ants});
+  hdz::AntennaPrep prep;
+  std::vector<int16_t> buf(2 * a.chunk), buf_b(in_b ? 2 * a.chunk : 0);
   std::vector<uint8_t> padded(hdz::STREAM);
   const auto on_cells = [&](const uint8_t *cells, size_t n) {
     std::memcpy(padded.data(), cells, n);
@@ -137,15 +142,26 @@ int replay(const Args &a) {
   double wall = 0;
   size_t got;
   while (left && (got = std::fread(buf.data(), 4, std::min<uint64_t>(left, a.chunk), in)) > 0) {
+    if (in_b) {
+      const size_t got_b = std::fread(buf_b.data(), 4, got, in_b);
+      if (got_b < got) {
+        std::fprintf(stderr, "hdz_replay: %s is shorter than %s: stopped after %.3f s\n", a.b, a.rec, double(pairs + got_b) / 40e6);
+        left = got = got_b;  // this last piece, then stop
+        if (!got) break;
+      }
+      prep.process(buf.data(), buf_b.data(), got);
+    }
+    const int16_t *b = in_b ? buf_b.data() : nullptr;
     const auto t0 = std::chrono::steady_clock::now();
-    if (bits) fe.push(buf.data(), got, cells_fn);
-    else dec.push(buf.data(), got, frame_fn);
+    if (bits) fe.push(buf.data(), got, cells_fn, b);
+    else dec.push(buf.data(), got, frame_fn, b);
     wall += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     left -= got, pairs += got;
     // frame periods since the last real frame, less one for the frame that would have come next
     while (a.frames && have_last && (pairs - last_at) * 60 >= (repeats + 2) * uint64_t(40e6)) out_frame(last.data()), repeats++;
   }
   std::fclose(in);
+  if (in_b) std::fclose(in_b);
   if (bits && std::fclose(bits) != 0) die("cannot write ", a.bits);
   if (a.frames && std::fflush(stdout) != 0) die("cannot write frames");
   print_status(bits ? fe.status() : dec.status(), wall > 0 ? double(pairs) / 40e6 / wall : 0, a.frames ? stderr : stdout);
@@ -156,21 +172,34 @@ int replay(const Args &a) {
 int bench(const Args &a) {
   FILE *in = std::fopen(a.rec, "rb");
   if (!in) die("cannot open ", a.rec);
-  std::vector<int16_t> iq;
-  int16_t buf[8192];
-  size_t got;
-  while ((got = std::fread(buf, 2, 8192, in)) > 0) iq.insert(iq.end(), buf, buf + got);
-  std::fclose(in);
+  const auto load = [&](FILE *f, const char *name) {  // the part --start / --seconds name
+    std::vector<int16_t> iq;
+    if (a.start > 0 && std::fseek(f, long(a.start * 40e6) * 4, SEEK_SET) != 0) die("cannot seek in ", name);
+    const size_t most = size_t(std::min(a.seconds * 40e6, 1e18));
+    int16_t buf[8192];
+    size_t got;
+    while (iq.size() / 2 < most && (got = std::fread(buf, 4, std::min<size_t>(4096, most - iq.size() / 2), f)) > 0) iq.insert(iq.end(), buf, buf + 2 * got);
+    std::fclose(f);
+    return iq;
+  };
+  std::vector<int16_t> iq = load(in, a.rec), iq_b;
+  if (a.b) {
+    FILE *in_b = std::fopen(a.b, "rb");
+    if (!in_b) die("cannot open ", a.b);
+    iq_b = load(in_b, a.b);
+    iq.resize(std::min(iq.size(), iq_b.size())), iq_b.resize(iq.size());
+    hdz::AntennaPrep().process(iq.data(), iq_b.data(), iq.size() / 2);  // (not timed: the radio does it as it unpacks)
+  }
   const size_t pairs = iq.size() / 2;
   double best = 1e30;
   hdz::Profile prof;
   hdz::Status st{};
   for (int run = 0; run < 3; run++) {
-    hdz::Decoder dec({a.offset, a.avg});
+    hdz::Decoder dec({a.offset, a.avg, a.b ? 2 : 1});
     uint64_t sink = 0;
     const hdz::Decoder::FrameFn on_frame = [&](const uint8_t *rgbx) { sink += rgbx[0]; };
     const auto t0 = std::chrono::steady_clock::now();
-    for (size_t at = 0; at < pairs; at += a.chunk) dec.push(&iq[2 * at], std::min(a.chunk, pairs - at), on_frame);
+    for (size_t at = 0; at < pairs; at += a.chunk) dec.push(&iq[2 * at], std::min(a.chunk, pairs - at), on_frame, a.b ? &iq_b[2 * at] : nullptr);
     const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (wall < best) best = wall, prof = dec.profile(), st = dec.status();
   }
@@ -196,6 +225,7 @@ int main(int argc, char **argv) {
     for (int i = 2; i < argc; i++) {
       const bool more = i + 1 < argc;
       if (more && !std::strcmp(argv[i], "--offset")) a.offset = std::atof(argv[++i]);
+      else if (more && !std::strcmp(argv[i], "--b")) a.b = argv[++i];
       else if (more && !std::strcmp(argv[i], "--start")) a.start = std::atof(argv[++i]);
       else if (more && !std::strcmp(argv[i], "--seconds")) a.seconds = std::atof(argv[++i]);
       else if (more && !std::strcmp(argv[i], "--avg")) a.avg = std::atoi(argv[++i]);
@@ -208,5 +238,5 @@ int main(int argc, char **argv) {
     }
     return a.bench ? bench(a) : replay(a);
   }
-  die("usage: hdz_replay --coef-from-bits CELLS_FILE FRAME OUT_PREFIX | --from-bits CELLS_FILE [--frame N] | REC.cs16 [--offset HZ] [--start S] [--seconds S] [--avg N] [--chunk PAIRS] [--osd] [--frames | --bits OUT]");
+  die("usage: hdz_replay --coef-from-bits CELLS_FILE FRAME OUT_PREFIX | --from-bits CELLS_FILE [--frame N] | REC.cs16 [--b REC-b.cs16] [--offset HZ] [--start S] [--seconds S] [--avg N] [--chunk PAIRS] [--osd] [--frames | --bits OUT]");
 }
