@@ -111,9 +111,12 @@ class FrontEnd {
   int bad_ = 0;                  // symbols in a row with incoherent pilots
   uint64_t sym_in_ = 0;          // symbols taken in since lock
 
-  // channel window: E of the last avg_ symbols after phase and slope correction, and the sums of E^2 over the
-  // scattered pilots in it
-  std::vector<cf> win_[2];       // avg_ x N
+  // channel window: the sums of E^2 over the scattered pilots of the last avg_ symbols (E: a symbol after phase and
+  // slope correction). Kept of each symbol: its 28 squares, to take them out of the sums again (sq_), and until it
+  // is the window's centre and goes to the equalizer, E itself (win_: half the window, so two antennas stay
+  // within a Quest core's 512 kB cache; a whole window of E each did not, and the copy out was a cache miss)
+  std::vector<cf> win_[2];       // avg_ / 2 x N
+  std::vector<cf> sq_[2];        // avg_ x 28
   std::vector<uint8_t> win_ph_;  // pilot phase per symbol
   float ph_votes_[4] = {};       // votes for the pilot cycle's offset
   std::vector<std::complex<double>> h2_sum_[2];

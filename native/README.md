@@ -542,6 +542,24 @@ to the equalizer 9.4 %, taking the carrier out before the FFT 6.3 % + its ramp 2
 6.3 %, the ring copy 5.9 %, the pilot-phase vote 4.3 %, the pilot fit 2.6 %, the h2 sums 1.5 %. On this PC nothing
 changed (sync + FFT 0.108 s: GCC had vectorised those loops).
 
+**Then:** the pilot-phase vote on one symbol in 8 once a lock is 64 symbols old, and half a window of symbols kept
+instead of a whole one (each symbol's 28 pilot squares are kept apart for taking them out of the sums; r1-g12
+sync + FFT on this PC 0.108 → 0.093 s). All builds in one batch on the Quest (01:47, headset just woken and not
+worn: quieter than the runs above, whose figures are about 1.18 × these; compare within a batch only):
+
+| front end (`hdz_queue`, r1-g12, cpu2 at 1.6512 GHz) | one antenna | two |
+|---|---|---|
+| as first built | 41–42 % | 74–75 % |
+| + FFT passes by hand, ring by straight copies | 32–33 % | 58–59 % |
+| + vote one in 8, half window | **29–30 %** | **53 %** |
+
+The equalizer's side of the same runs: 33 % and 57–60 %. Stage timers of the last build, two antennas (share of
+real time): FFT 23.5 % (4.6 µs each: near what the core's two multiply units give for radix 4), the copy to the
+equalizer 7.8 %, the band's ramp and turn 5.4 %, the carrier out before the FFT 4.9 % + its ramp 1.9 %, the ring
+copy 4.1 %, pilot fit 2.2 %, h2 sums 1.1 %, vote 0.7 %. `spike/scratch/stage_times.py` writes that instrumented
+copy. The headset must be awake for the cap: asleep, cpu2 runs at 2.36 GHz (`input keyevent KEYCODE_WAKEUP`, then
+the cap is back within 10–40 s with the app in front).
+
 ## How the front end works
 
 - `Resampler`: mix the carrier to 0 Hz (an oscillator table, rebuilt from the exact phase every 4096 inputs),

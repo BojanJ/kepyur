@@ -185,7 +185,8 @@ FrontEnd::FrontEnd(double offset_hz, int avg_cycles, int antennas)
       // always were: the 4 kB buffers' places against each other show in the speed of the loops over them)
       ring_{std::vector<cf>(RING), std::vector<cf>(ants_ == 2 ? RING : 0)},
       pref_{std::vector<cf>(24), std::vector<cf>(ants_ == 2 ? 24 : 0)},
-      win_{std::vector<cf>(size_t(avg_) * N), std::vector<cf>(ants_ == 2 ? size_t(avg_) * N : 0)},
+      win_{std::vector<cf>(size_t(avg_ / 2) * N), std::vector<cf>(ants_ == 2 ? size_t(avg_ / 2) * N : 0)},
+      sq_{std::vector<cf>(size_t(avg_) * 28), std::vector<cf>(ants_ == 2 ? size_t(avg_) * 28 : 0)},
       win_ph_(avg_),
       h2_sum_{std::vector<std::complex<double>>(112), std::vector<std::complex<double>>(ants_ == 2 ? 112 : 0)},
       h2_cnt_(112),
@@ -381,12 +382,14 @@ void FrontEnd::track(const FrameFn &on_frame) {
     const double w = sym_t_ + CP - BACK;
     if (double(ny_) < w + N + 1) return;
     const double t0 = now();
-    cf *const e = &win_[0][size_t(sym_in_ % avg_) * N];
-    cf *const ex[2] = {e, ants_ == 2 ? &win_[1][size_t(sym_in_ % avg_) * N] : nullptr};  // per antenna
+    const int half = avg_ / 2;  // (the row of the symbol half a window back: it went to the equalizer a symbol ago)
+    cf *const e = &win_[0][size_t(sym_in_ % half) * N];
+    cf *const ex[2] = {e, ants_ == 2 ? &win_[1][size_t(sym_in_ % half) * N] : nullptr};  // per antenna
+    cf *const sq[2] = {&sq_[0][size_t(sym_in_ % avg_) * 28], ants_ == 2 ? &sq_[1][size_t(sym_in_ % avg_) * 28] : nullptr};
     if (sym_in_ >= uint64_t(avg_)) {  // the symbol leaving the window takes its pilots with it
       const int ph = win_ph_[sym_in_ % avg_];
       for (int x = 0; x < ants_; x++)
-        for (int n = ph; n < 112; n += 4) h2_sum_[x][n] -= std::complex<double>(ex[x][LAY.comb[n]] * ex[x][LAY.comb[n]]);
+        for (int n = ph; n < 112; n += 4) h2_sum_[x][n] -= std::complex<double>(sq[x][n / 4]);
       for (int n = ph; n < 112; n += 4) h2_cnt_[n]--;
     }
     // bin j (carrier j - 513) is the FFT's (j + 512) mod N times exp(i wph (j - 512)), the window's ramp
@@ -493,9 +496,12 @@ void FrontEnd::track(const FrameFn &on_frame) {
     // ofdm.pilot_phase (the quarter of the comb whose median power is largest), as a vote only: the scattered
     // pilots step one quarter down the comb every symbol, so the phase follows that cycle and the votes pick its
     // offset (a single symbol's median can be wrong where ofdm.py's is taken as it comes)
+    // (asked of every symbol for the first 64 after a lock, then of one in 8: the offset only moves when the
+    // symbols' place does, and that unlocks)
+    const bool ask = sym_in_ < 64 || sym_in_ % 8 == 0;
     int meas = 0;
     float best = -1;
-    for (int b = 0; b < 4; b++) {
+    for (int b = 0; ask && b < 4; b++) {
       float pw[28], med = 0;  // the two middle values' sum, found by rank (counting vectorises, a sort does not)
       for (int n = 0; n < 28; n++) pw[n] = std::norm(e[LAY.comb[b + 4 * n]]);
       if (ants_ == 2)
@@ -508,13 +514,13 @@ void FrontEnd::track(const FrameFn &on_frame) {
       if (med > best) best = med, meas = b;
     }
     const int off = int((meas + sym_in_) % 4);  // phase = (offset - symbol) mod 4
-    if (good)
+    if (good && ask)
       for (int o = 0; o < 4; o++) ph_votes_[o] = ph_votes_[o] * 0.98f + (o == off);
     const int best_off = int(std::max_element(ph_votes_, ph_votes_ + 4) - ph_votes_);
     const int ph = int(((best_off - int(sym_in_ % 4)) % 4 + 4) % 4);
     win_ph_[sym_in_ % avg_] = uint8_t(ph);
     for (int x = 0; x < ants_; x++)
-      for (int n = ph; n < 112; n += 4) h2_sum_[x][n] += std::complex<double>(ex[x][LAY.comb[n]] * ex[x][LAY.comb[n]]);
+      for (int n = ph; n < 112; n += 4) h2_sum_[x][n] += std::complex<double>(sq[x][n / 4] = ex[x][LAY.comb[n]] * ex[x][LAY.comb[n]]);
     for (int n = ph; n < 112; n += 4) h2_cnt_[n]++;
     sym_in_++;
     prof_.sync_fft += now() - t0;
@@ -535,8 +541,8 @@ void FrontEnd::track(const FrameFn &on_frame) {
 // The symbol at the window's centre, to the equalizer: here, or under push_sync a copy for its thread.
 void FrontEnd::equalize_out(const FrameFn &on_frame) {
   const uint64_t s = sym_in_ - avg_ / 2;
-  const cf *band = &win_[0][size_t(s % avg_) * N + B0];
-  const cf *band_b = ants_ == 2 ? &win_[1][size_t(s % avg_) * N + B0] : nullptr;
+  const cf *band = &win_[0][size_t(s % (avg_ / 2)) * N + B0];
+  const cf *band_b = ants_ == 2 ? &win_[1][size_t(s % (avg_ / 2)) * N + B0] : nullptr;
   const int ph = win_ph_[s % avg_];
   float h2[5][EqIn::NC];
   EqIn *in = eq_out_ ? &eq_out_->emplace_back() : nullptr;
