@@ -217,9 +217,13 @@ void FrontEnd::push_resampled(const cf *y, size_t n, const FrameFn &on_frame, co
   assert((y_b != nullptr) == (ants_ == 2));
   while (n) {  // in pieces push's size, so the ring never laps what run() still needs
     const size_t m = std::min<size_t>(n, 4096 * Resampler::UP / Resampler::DOWN + 2);
-    for (size_t i = 0; i < m; i++) ring_[0][(ny_ + i) & (RING - 1)] = y[i];
+    // (two straight copies: sample by sample with the index masked this was a fifth of the two-antenna front end)
+    const size_t at = ny_ & (RING - 1), first = std::min<size_t>(m, RING - at);
+    std::memcpy(static_cast<void *>(&ring_[0][at]), y, first * sizeof(cf));
+    std::memcpy(static_cast<void *>(ring_[0].data()), y + first, (m - first) * sizeof(cf));
     if (y_b) {
-      for (size_t i = 0; i < m; i++) ring_[1][(ny_ + i) & (RING - 1)] = y_b[i];
+      std::memcpy(static_cast<void *>(&ring_[1][at]), y_b, first * sizeof(cf));
+      std::memcpy(static_cast<void *>(ring_[1].data()), y_b + first, (m - first) * sizeof(cf));
       y_b += m;
     }
     ny_ += m, y += m, n -= m;

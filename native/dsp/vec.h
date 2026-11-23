@@ -13,5 +13,6 @@ inline f4 load4(const float *p) {
   return v;
 }
 inline float sum4(f4 v) { return (v[0] + v[1]) + (v[2] + v[3]); }
+inline void store4(float *p, f4 v) { __builtin_memcpy(p, &v, sizeof v); }
 
 }  // namespace hdz

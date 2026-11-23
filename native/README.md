@@ -525,6 +525,23 @@ end ran at 58–68 % where this bench says 48 %, so in flight two antennas would
 antenna A alone the front end is dearer than usual: the cyclic-prefix check runs every 64 symbols while the pilots
 are incoherent. Two antennas take that away, hence only × 1.3 there.)
 
+**After that bench, the same night:** stage timers in a scratch build on the Quest (no profiler there: the kernel
+gives `simpleperf` no events) put half the front end in the FFT, 21 % of real time per antenna = 8 µs per
+1024-point FFT. The NDK's Clang had left the stride-4 pass scalar for arm64. Every pass is now written four wide
+by the vector type (`fft.cpp`), and the ring is filled by two straight copies. Same core, same cap:
+
+| front end (`hdz_queue`) | one antenna | two |
+|---|---|---|
+| clean signal, before | 45–49 % | 85–90 % |
+| clean signal, after | **39 %** | **71–72 %** |
+| poor signal on A, before | 71–73 % | 91–92 % |
+| poor signal on A, after | 62 % | 71 % |
+
+What is left in the two-antenna front end, from the timers before the FFT change (share of real time): the copy
+to the equalizer 9.4 %, taking the carrier out before the FFT 6.3 % + its ramp 2.3 %, the band's ramp and turn
+6.3 %, the ring copy 5.9 %, the pilot-phase vote 4.3 %, the pilot fit 2.6 %, the h2 sums 1.5 %. On this PC nothing
+changed (sync + FFT 0.108 s: GCC had vectorised those loops).
+
 ## How the front end works
 
 - `Resampler`: mix the carrier to 0 Hz (an oscillator table, rebuilt from the exact phase every 4096 inputs),

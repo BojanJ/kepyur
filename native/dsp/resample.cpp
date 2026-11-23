@@ -96,12 +96,12 @@ size_t Resampler::process(const int16_t *iq, size_t pairs, std::complex<float> *
 void AntennaPrep::Dc::run(int16_t *x, size_t pairs) {
   while (pairs) {
     const int n = int(std::min<size_t>(pairs, size_t(BLOCK - fill)));
-    int64_t a = 0, b = 0;
-    for (int i = 0; i < n; i++) {
-      const int vi = x[2 * i], vq = x[2 * i + 1];
-      a += vi, b += vq;
-      x[2 * i] = int16_t(std::clamp(vi - ei, -32768, 32767)), x[2 * i + 1] = int16_t(std::clamp(vq - eq, -32768, 32767));
-    }
+    int32_t a = 0, b = 0;  // (32 bits hold a block's sum: 4096 x 32768; with 64 the loop does not vectorise)
+    const int32_t di = ei, dq = eq;
+    // (sums and subtraction apart, both over the flat I, Q, I, Q: as loops over pairs they do not vectorise)
+    for (int k = 0; k < 2 * n; k++) a += x[k], b += k & 1 ? -x[k] : x[k];  // I + Q and I - Q
+    a = (a + b) / 2, b = a - b;
+    for (int k = 0; k < 2 * n; k++) x[k] = int16_t(std::clamp(int32_t(x[k]) - (k & 1 ? dq : di), -32768, 32767));
     si += a, sq += b, fill += n, x += 2 * n, pairs -= size_t(n);
     if (fill == BLOCK) {
       const int k = std::min(++blocks, 64);
