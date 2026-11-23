@@ -1,4 +1,5 @@
 // hdz_unit: C++ unit tests, plain asserts; exit code 0 = pass. Built under ASan + UBSan (HDZ_SANITIZE).
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <complex>
@@ -302,12 +303,51 @@ void datalink() {
   }
 }
 
+// AntennaPrep: B comes out 6 samples later, both antennas lose their DC, and chunking changes nothing.
+void antenna_prep() {
+  const size_t n = 1000000;
+  {  // prep_delay: a pattern whose mean over any 4096 pairs is 0, so the DC tracker leaves it alone
+    std::vector<int16_t> a(2 * n, 0), b(2 * n);
+    for (size_t i = 0; i < n; i++) b[2 * i] = int16_t((i % 2 ? -1 : 1) * int(i / 2 % 1000 + 1)), b[2 * i + 1] = int16_t(-b[2 * i]);
+    const auto in = b;
+    hdz::AntennaPrep prep;
+    prep.process(a.data(), b.data(), n);
+    static_assert(hdz::AntennaPrep::SKEW == 6);
+    for (size_t i = 0; i < 12; i++) assert(b[i] == 0);
+    for (size_t i = 12; i < 2 * n; i++) assert(b[i] == in[i - 12]);
+    for (size_t i = 0; i < 2 * n; i++) assert(a[i] == 0);
+  }
+  // prep_dc: the adapter's offsets (file units, antenna A and B on 2026-11-24) under a signal
+  std::vector<int16_t> a(2 * n), b(2 * n);
+  for (size_t i = 0; i < n; i++) {
+    const int16_t sq = i % 2 ? -100 : 100;
+    a[2 * i] = 33, a[2 * i + 1] = 16, b[2 * i] = int16_t(-269 + sq), b[2 * i + 1] = int16_t(-204 - sq);
+  }
+  const auto a_in = a, b_in = b;
+  {
+    hdz::AntennaPrep prep;
+    prep.process(a.data(), b.data(), n);
+    double m[4] = {};
+    for (size_t i = 65536; i < n; i++) m[0] += a[2 * i], m[1] += a[2 * i + 1], m[2] += b[2 * i], m[3] += b[2 * i + 1];
+    for (double &v : m) v /= double(n - 65536);
+    std::printf("antenna_prep: means after 65536 pairs A %+.2f %+.2f B %+.2f %+.2f\n", m[0], m[1], m[2], m[3]);
+    for (double v : m) assert(std::abs(v) <= 1);
+  }
+  for (size_t chunk : {size_t(1), size_t(1000), size_t(65536)}) {  // prep_chunks
+    auto ca = a_in, cb = b_in;
+    hdz::AntennaPrep prep;
+    for (size_t at = 0; at < n; at += chunk) prep.process(&ca[2 * at], &cb[2 * at], std::min(chunk, n - at));
+    assert(ca == a && cb == b);
+  }
+}
+
 int main(int argc, char **argv) {
   static_assert(hdz::STREAM == 334180);
   assert(hdz::W == 960 && hdz::H == 720 && hdz::ROWS * 8 == hdz::H && hdz::UNITS * 16 == hdz::W);
   blocks_garbage();
   decode_garbage();
   resampler();
+  antenna_prep();
   ramp();
   fft();
   datalink();

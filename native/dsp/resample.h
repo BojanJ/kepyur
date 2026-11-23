@@ -33,4 +33,25 @@ class Resampler {
   uint64_t n_ = 0;                           // input samples so far
 };
 
+// Two-antenna input (the 8812BU's path A and path B): B delayed to line up with A, and each antenna's DC taken out
+// (B's is ~21 LSB, 12 dB over one carrier: on a channel tuned without a shift it fills the signal's empty centre).
+class AntennaPrep {
+ public:
+  static constexpr int SKEW = 6;  // samples B leads A at 40 MS/s (wifi-sdr FINDINGS: 5.9)
+  // In place, int16 I, Q pairs. State carries across calls: any chunking gives the same output.
+  void process(int16_t *a, int16_t *b, size_t pairs);
+
+ private:
+  struct Dc {  // the mean of whole blocks of BLOCK samples, counted from the first: a running mean of the last 64
+    static constexpr int BLOCK = 4096;
+    int64_t si = 0, sq = 0;
+    double mi = 0, mq = 0;
+    int ei = 0, eq = 0;  // what is subtracted now
+    int fill = 0, blocks = 0;
+    void run(int16_t *x, size_t pairs);
+  };
+  Dc dc_[2];
+  int16_t held_[2 * SKEW] = {};  // B's last SKEW pairs, still to come out
+};
+
 }  // namespace hdz

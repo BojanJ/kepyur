@@ -93,4 +93,42 @@ size_t Resampler::process(const int16_t *iq, size_t pairs, std::complex<float> *
   return n_out;
 }
 
+void AntennaPrep::Dc::run(int16_t *x, size_t pairs) {
+  while (pairs) {
+    const int n = int(std::min<size_t>(pairs, size_t(BLOCK - fill)));
+    int64_t a = 0, b = 0;
+    for (int i = 0; i < n; i++) {
+      const int vi = x[2 * i], vq = x[2 * i + 1];
+      a += vi, b += vq;
+      x[2 * i] = int16_t(std::clamp(vi - ei, -32768, 32767)), x[2 * i + 1] = int16_t(std::clamp(vq - eq, -32768, 32767));
+    }
+    si += a, sq += b, fill += n, x += 2 * n, pairs -= size_t(n);
+    if (fill == BLOCK) {
+      const int k = std::min(++blocks, 64);
+      mi += (double(si) / BLOCK - mi) / k, mq += (double(sq) / BLOCK - mq) / k;
+      ei = int(std::lround(mi)), eq = int(std::lround(mq));
+      si = sq = 0, fill = 0;
+      if (blocks > 64) blocks = 64;
+    }
+  }
+}
+
+void AntennaPrep::process(int16_t *a, int16_t *b, size_t pairs) {
+  // B through a delay line of SKEW pairs: what was held comes out first, the chunk's last pairs are held
+  int16_t tail[2 * SKEW];
+  if (pairs >= SKEW) {
+    std::copy(b + 2 * (pairs - SKEW), b + 2 * pairs, tail);
+    std::copy_backward(b, b + 2 * (pairs - SKEW), b + 2 * pairs);
+    std::copy(held_, held_ + 2 * SKEW, b);
+    std::copy(tail, tail + 2 * SKEW, held_);
+  } else {
+    std::copy(b, b + 2 * pairs, tail);
+    std::copy(held_, held_ + 2 * pairs, b);
+    std::copy(held_ + 2 * pairs, held_ + 2 * SKEW, held_);
+    std::copy(tail, tail + 2 * pairs, held_ + 2 * (SKEW - pairs));
+  }
+  dc_[0].run(a, pairs);
+  dc_[1].run(b, pairs);
+}
+
 }  // namespace hdz
