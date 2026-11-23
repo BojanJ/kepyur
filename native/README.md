@@ -505,7 +505,25 @@ One antenna costs what it did (r1-g12 `--bench`, sync + FFT 0.109 s before and a
 `hdz_queue REC.cs16 0 SCALE REC-b.cs16` replays the radio's front-end queue with both antennas. Against the Quest's
 loads at 1.65 GHz (round 22 flight: resample 55–60 %, front end 58–68 %, equalize ~35 %) that is a second resample
 thread at 55–60 %, the equalizer at ~57 %, and **the front-end thread at 96–113 %: with both FFTs on that thread
-two antennas do not fit a Quest core.** Not measured on the Quest itself.
+two antennas do not fit a Quest core.**
+
+Measured on the Quest 3S the same night (the tools pinned to cpu2 with the app in front, cap read back 1.6512 GHz
+before every run, two runs each; `logs/20261124-0115-quest3s-two-antenna-bench/bench.txt`). Load = share of real
+time on that one core:
+
+| | one antenna | two | × |
+|---|---|---|---|
+| clean signal (`r1-g12`, as both antennas): front end (`hdz_queue`) | 48 % | 85–88 % | 1.8 |
+| the same: equalizer | 39–40 % | 68–69 % | 1.73 |
+| the same: resample (`--bench`, 2.0 s of signal) | 1.109 s = 55 % | 2.230 s: two threads of 55 % | |
+| the same: sync + FFT / equalize (`--bench`) | 0.756 / 0.779 s | 1.371 / 1.351 s | 1.81 / 1.73 |
+| poor signal on A (`ab-r2-bench-g30` 2.1–4.2 s): front end | 71–73 % (0 frames) | 91–92 % (125 frames) | 1.3 |
+| the same: equalizer | 32 % | 70 % | |
+
+No block was dropped in these 2 s replays (deepest queue 78 of 256). But the round 22 flight's one-antenna front
+end ran at 58–68 % where this bench says 48 %, so in flight two antennas would sit at or over 100 %. (With a poor
+antenna A alone the front end is dearer than usual: the cyclic-prefix check runs every 64 symbols while the pilots
+are incoherent. Two antennas take that away, hence only × 1.3 there.)
 
 ## How the front end works
 
