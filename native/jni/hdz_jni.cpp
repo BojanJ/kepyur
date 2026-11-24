@@ -190,6 +190,10 @@ JNIEXPORT void JNICALL Java_com_kepyurhd_app_Native_setGain(JNIEnv *, jclass, jd
   if (g_radio) g_radio->set_gain(db);
 }
 
+JNIEXPORT void JNICALL Java_com_kepyurhd_app_Native_setAntennas(JNIEnv *, jclass, jint n) {
+  if (g_radio) g_radio->set_antennas(n);
+}
+
 JNIEXPORT void JNICALL Java_com_kepyurhd_app_Native_record(JNIEnv *env, jclass, jdouble seconds, jstring prefix) {
   const char *p = env->GetStringUTFChars(prefix, nullptr);
   if (g_radio) g_radio->record(seconds, p);

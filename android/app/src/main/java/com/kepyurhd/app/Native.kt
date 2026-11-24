@@ -18,6 +18,8 @@ object Native {
     @JvmStatic external fun watch(hz: Double)
     /** Debug: gain from the next tune on: 999 = follows the signal (the default); 0..49 = fixed, dB; < 0 = the chip's AGC. */
     @JvmStatic external fun setGain(db: Double)
+    /** Debug: 1 = antenna A (the default), 2 = both of the adapter's antennas combined. From the next watch on. */
+    @JvmStatic external fun setAntennas(n: Int)
     /** Debug: save the next [seconds] of watched IQ as [prefix].cs16 + .json. */
     @JvmStatic external fun record(seconds: Double, prefix: String)
     @JvmStatic external fun status(): String

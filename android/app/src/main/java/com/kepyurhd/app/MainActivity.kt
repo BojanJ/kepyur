@@ -108,8 +108,15 @@ class MainActivity : Activity() {
         debugExtras(intent)
     }
 
-    /** adb shell am start -n com.kepyurhd.app/.MainActivity --ef gain 12 --ef record 2   (gain 999: follow the signal again) */
+    /** adb shell am start -n com.kepyurhd.app/.MainActivity --ef gain 12 --ef record 2 --ei antennas 2
+     *  (gain 999: follow the signal again; antennas 1: antenna A alone, the default) */
     private fun debugExtras(i: Intent) {
+        if (i.hasExtra("antennas")) {
+            val n = i.getIntExtra("antennas", 1)
+            Native.setAntennas(n)
+            Native.log("debug: antennas $n")
+            if (watchingHz > 0 && state == State.RUNNING && !i.hasExtra("gain")) Native.watch(watchingHz)  // (gain restarts it below)
+        }
         if (i.hasExtra("gain")) {
             val g = i.getFloatExtra("gain", 12f).toDouble()
             Native.setGain(g)
@@ -289,6 +296,7 @@ class MainActivity : Activity() {
             if (m == "watch" && locked) append(" · %.0f fps".format(video?.optDouble("fps") ?: 0.0))
             val gain = s.optDouble("gain_db", -1.0)
             if (m == "watch" && gain >= 0) append(" · gain %.0f dB".format(gain)).append(if (s.optBoolean("gain_auto")) "" else " fixed")
+            if (m == "watch" && s.optInt("antennas") == 2) append(" · 2 ant")
             if (s.optBoolean("usb_unstable")) append(" · USB unstable")
             val load = s.optDouble("dsp_load")
             val dropped = s.optLong("dropped")
