@@ -573,6 +573,26 @@ copy 4.1 %, pilot fit 2.2 %, h2 sums 1.1 %, vote 0.7 %. `spike/scratch/stage_tim
 copy. The headset must be awake for the cap: asleep, cpu2 runs at 2.36 GHz (`input keyevent KEYCODE_WAKEUP`, then
 the cap is back within 10–40 s with the app in front).
 
+**Live on this PC (2026-11-24 09:39, T4U, VTX on R2 a few metres away, automatic gain,
+`hdz_live --watch 5695 --antennas N`; `logs/20261124-0939-pc-two-antenna-live/`):**
+
+| run, in this order | fps after 5 s (min) | EVM | frames / dropped | gain, level A / B | loads: resample (b), front end, equalize |
+|---|---|---|---|---|---|
+| 2 antennas, 60 s | 60.0 (60) | −17.5 dB | 3604 / 33 (25 while locking) | 29 dB, 90 / 195 | 29 % (17 %), 14 %, 17 % |
+| 1 antenna, 60 s | 40.3 (0) | −12.6 dB, −7.7 at the end | 2458 / 530 | 30–36 dB, 92–138 | 19 %, 8 %, 12 % |
+| 1 antenna, 30 s | 60.0 (60) | −15.9 dB | 1828 / 14 | 35 dB, 189 | 18 %, 8 %, 12 % |
+| 2 antennas, 30 s | 60.0 (60) | −17.8 dB | 1852 / 15 | 24 dB, 50 / 99 | 27 % (16 %), 13 %, 17 % |
+| 1 antenna, 30 s | 60.0 (60) | −16.1 dB | 1834 / 14 | 35 dB, 163 | 19 %, 8 %, 12 % |
+| 2 antennas, 30 s | 60.0 (60) | −17.7 dB | 1852 / 14 | 24–29 dB, 73 / 158 | 27 % (16 %), 14 %, 17 % |
+
+No USB, front-end, equalizer or decode drops and no stream restart in any run. Two antennas held 60 fps every time
+with the EVM 1.6–1.9 dB better than antenna A's best. Antenna A alone faded out over the second run (to 0 fps
+with its level unchanged: the room changed, nothing was touched here) and was back at 60 fps ten minutes later, so
+that run says the two antennas ride through what one does not, not how often that happens. Antenna B is the
+stronger here by 6 dB and the gain follows it: A then runs 6–11 dB under the gain it gets alone (level 50–100).
+The resample figure with two antennas includes the wait for B's thread. Not tried: one antenna shadowed by hand
+(they are inside the adapter's case).
+
 ## How the front end works
 
 - `Resampler`: mix the carrier to 0 Hz (an oscillator table, rebuilt from the exact phase every 4096 inputs),
