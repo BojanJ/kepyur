@@ -286,11 +286,13 @@ taken, `decode_rows`; `decode_load` is the decode thread's time per frame). Each
 up the frame in progress and waits for the next frame start.
 
 `--antennas 2` (`Radio::set_antennas`, from the next watch on; default 1): both of the adapter's antennas, combined
-per carrier (Two antennas, below). The DSP thread unpacks both antennas from each bank and hands B to a sixth
-thread (its delay and resampler) while it resamples A, and waits for it: the front end gets the two as one block.
-The gain follows the stronger antenna. Status: `antennas` (what the watch runs: an adapter with one path runs 1
-and the log says so), `resample_b` (the sixth thread's load; `dsp_load` then includes the wait for it), `level_a`,
-`level_b` (`level` is the larger). `--record` also writes `PREFIX-b.cs16`, as the adapter sent it, for
+per carrier (Two antennas, below). The DSP thread unpacks both antennas from each bank, resamples A and passes the
+block with B's bank to a sixth thread (B's delay and resampler), which queues it for the front end. That queue
+(16 blocks) is the one the DSP thread waits on when it is full instead of dropping: both resamplers must see the
+same banks. (First built as a helper the DSP thread waited for on every bank: on the Quest that wait filled the
+DSP thread, 48 450 banks dropped in 2 minutes.) The gain follows the stronger antenna. Status: `antennas` (what
+the watch runs: an adapter with one path runs 1 and the log says so), `resample_b` (the sixth thread's load),
+`level_a`, `level_b` (`level` is the larger). `--record` also writes `PREFIX-b.cs16`, as the adapter sent it, for
 `hdz_replay PREFIX.cs16 --b PREFIX-b.cs16`. The scan still listens on antenna A alone. `hdz_sim` plays a
 recording's `-b.cs16` twin as the second antenna; through it `ab-r2-bench-g30` (R2,
 `HDZ_SIM_CENTRE=5695e6 hdz_sim --watch 5695 --antennas 2`) gives 60 fps where one antenna gives none (ctest `sim`).
@@ -592,6 +594,33 @@ that run says the two antennas ride through what one does not, not how often tha
 stronger here by 6 dB and the gain follows it: A then runs 6–11 dB under the gain it gets alone (level 50–100).
 The resample figure with two antennas includes the wait for B's thread. Not tried: one antenna shadowed by hand
 (they are inside the adapter's case).
+
+**Live on the Quest 3S (2026-11-24 10:07, app in front, headset awake, cap read back 1.6512 GHz, VTX on R2 on the
+bench, `--ei antennas N`; `logs/20261124-1007-quest3s-two-antenna-live2/`, the first try with the waiting helper in
+`logs/20261124-0955-quest3s-two-antenna-live/`). Mean / max load of each thread from the status lines:**
+
+| | resample | resample b | front end | equalize | decode | fps mean (min) | front-end blocks dropped |
+|---|---|---|---|---|---|---|---|
+| 1 antenna, 2 min | 58 / 62 % | – | 52 / 59 % | 36 / 40 % | 24 / 27 % | 58.6 (48, one adapter reopen) | 0 |
+| 2 antennas, 2 min | 75 / 84 % | 67 / 74 % | **92 / 99 %** | 71 / 82 % | 28 / 35 % | 51.2 (0) | 5734 |
+| 2 antennas, 1 min | 76 / 85 % | 68 / 71 % | **91 / 98 %** | 73 / 78 % | 29 / 34 % | 57.1 (37) | 529 |
+| 1 antenna, 1 min | 57 / 59 % | – | 49 / 54 % | 37 / 39 % | 24 / 26 % | 60.0 (60) | 0 |
+
+**Two antennas do not fit the Quest at 1.65 GHz: the front end is full.** No USB bank was dropped, but the stream
+restarted on missed deadlines 3–6 times a minute (`deadline: bank N ended ... after due`), which one antenna did
+not show. For the first 30–60 s after the app starts the cap is not yet in force (2.36 GHz): there two antennas ran
+60 fps with resample 50 %, b 47 %, front end 62–71 %, equalize 47–54 %, decode 20 % and nothing dropped, which is
+the loads above × 1.65 / 2.36. Read the cap before believing a number.
+
+The front end costs more live than `hdz_queue` says on the same core at the same clock (one antenna 52 % against
+30–33 %, two 92 % against 53–62 %): in the radio its input comes from another core and its symbols go to another
+(two antennas: 88 kB in and 89 kB out per 0.2 ms block), in the bench everything is in one thread's cache. All six
+cores are the same part (A78C, `CPU part 0xd4b`), cpu0–1 capped at 1.92 GHz and cpu2–5 at 1.65 GHz.
+
+Tried and taken out again: the resamplers and the equalizer pinned to a core each (cpu3–5) with two antennas. It
+was worse (resample 91 %, 21 370 USB banks dropped in 2 minutes; unpinned they also use cpu0–1). Not measured:
+two antennas at `debug.oculus.cpuLevel 5` (2.05 GHz, loads × 0.8 if they scale): the app, restarted for it, found
+no channel (the scan read no samples, as on 2026-11-22; it wants the adapter replugged).
 
 ## How the front end works
 

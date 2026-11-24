@@ -168,6 +168,7 @@ bool Radio::reopen() {
 void Radio::close() {
   _stop = true;
   _qcv.notify_all();
+  _bcv.notify_all();
   if (_rx) {
     std::lock_guard<std::mutex> l(_rxm);
     _rx->stop();
@@ -198,7 +199,10 @@ void Radio::close() {
     _dq.clear();
   }
   _rs.reset();
-  _rs_b.reset();
+  {
+    std::lock_guard<std::mutex> l(_bm);
+    _bq.clear();
+  }
   for (FILE **f : {&_rec, &_rec_b})
     if (*f) std::fclose(*f), *f = nullptr;
   if (_rx) {
@@ -361,13 +365,14 @@ void Radio::dsp_loop() {
     if (fresh) {
       // a mode change: set the radio up for it (a new watch builds a new resampler and front end)
       _rs.reset();
-      _rs_b.reset();
       _rs_gen = ~0u;
       _agc = GainControl(kGainStart, _gain_max);
       _lv_power = _lv_power_b = 0;
       _lv_banks = 0;
       {
-        std::lock_guard<std::mutex> l(_fqm);
+        std::scoped_lock l(_bm, _fqm);
+        for (auto &f : _bq) _bpool.push_back(std::move(f.iq_b)), recycle(f);
+        _bq.clear();
         for (auto &f : _fq) recycle(f);
         _fq.clear();
       }
@@ -451,7 +456,6 @@ void Radio::handle_watch(Bank &b) {
   if (!_rs || b.shift_hz != _rs_shift) {
     // the carrier sits at shift_hz (requested - hardware centre) in the samples
     _rs = std::make_unique<hdz::Resampler>(b.shift_hz);
-    _rs_b.reset();
     _rs_shift = b.shift_hz;
     _watch_id++;
     bool two, asked;
@@ -461,11 +465,8 @@ void Radio::handle_watch(Bank &b) {
       two = asked && _paths >= 2;
     }
     if (asked && !two) KP_LOGW("radio: one antenna (the adapter has one path)");
-    if (two) {  // antenna B: its own resampler, behind a delay; the offset of both taken out (resample.h)
-      _rs_b = std::make_unique<hdz::Resampler>(b.shift_hz);
-      _rs->remove_dc(), _rs_b->remove_dc();
-      _prep = {};
-    }
+    if (two) _rs->remove_dc();  // the offset of both antennas is taken out (resample.h); B's side: resample_b_loop
+    _two = two;
     _ants = two ? 2 : 1;
     _lv_power = _lv_power_b = 0;
     _lv_banks = 0;
@@ -480,35 +481,40 @@ void Radio::handle_watch(Bank &b) {
     _faults.add(now_ms());
   }
   _rs_gen = b.gen;
-  const bool two = bool(_rs_b);
-  if (two) unpack2(b.data, _iq, _iq_b);
+  if (_two) unpack2(b.data, _iq, _iq_b);
   else unpack(b.data, _iq);
   record_bank(b);
   gain_bank();
-  std::vector<std::complex<float>> y, y_b;
+  std::vector<std::complex<float>> y;
   {
     std::lock_guard<std::mutex> l(_fqm);
-    for (auto *v : {&y, &y_b})
-      if (!_fpool.empty() && (two || v == &y)) {
-        *v = std::move(_fpool.back());
-        _fpool.pop_back();
-      }
+    if (!_fpool.empty()) {
+      y = std::move(_fpool.back());
+      _fpool.pop_back();
+    }
   }
-  const size_t pairs = _iq.size() / 2, room = pairs * hdz::Resampler::UP / hdz::Resampler::DOWN + 2;
-  if (two) {  // the helper takes antenna B (resample_b_loop) while this thread does A
-    y_b.resize(room);
+  const size_t pairs = _iq.size() / 2;
+  y.resize(pairs * hdz::Resampler::UP / hdz::Resampler::DOWN + 2);
+  y.resize(_rs->process(_iq.data(), pairs, y.data()));
+  FBlock blk{std::move(y), {}, {}, _watch_id, _rs_shift};
+  if (_two) {  // on to antenna B's resampler (resample_b_loop), which queues it for the front end
     {
-      std::lock_guard<std::mutex> l(_bm);
-      _b_job = &y_b;
+      std::unique_lock<std::mutex> l(_bm);
+      _bcv.wait(l, [&] { return _bq.size() < kBQueue || _stop; });
+      blk.iq_b = std::move(_iq_b);
+      if (!_bpool.empty()) {
+        _iq_b = std::move(_bpool.back());
+        _bpool.pop_back();
+      }
+      _bq.push_back(std::move(blk));
     }
     _bcv.notify_all();
+    return;
   }
-  y.resize(room);
-  y.resize(_rs->process(_iq.data(), pairs, y.data()));
-  if (two) {
-    std::unique_lock<std::mutex> l(_bm);
-    _bcv.wait(l, [&] { return !_b_job; });
-  }
+  queue_block(blk);
+}
+
+void Radio::queue_block(FBlock &blk) {
   {
     std::lock_guard<std::mutex> l(_fqm);
     if (_fq.size() >= kFrontEndQueue) {  // the front end is behind: drop the oldest block (it re-locks), never wait
@@ -516,7 +522,7 @@ void Radio::handle_watch(Bank &b) {
       _fq.pop_front();
       _fdropped++;
     }
-    _fq.push_back(FBlock{std::move(y), std::move(y_b), _watch_id, _rs_shift});
+    _fq.push_back(std::move(blk));
   }
   _fqcv.notify_one();
 }
@@ -527,25 +533,47 @@ void Radio::recycle(FBlock &f) {
   if (f.y_b.capacity()) _fpool.push_back(std::move(f.y_b));
 }
 
-// Antenna B's half of handle_watch: the bank in _iq_b through the delay and B's resampler. Both resamplers have had
-// the same number of samples since they were built, so the two blocks come out the same length.
+// Antenna B's half of handle_watch: each block's bank of B through the delay and B's resampler, then the block to
+// the front end's queue. A's resampler and this one are built for the same watch and see the same banks, so the two
+// halves of a block come out the same length.
 void Radio::resample_b_loop() {
   boost_thread("dsp b");
+  std::unique_ptr<hdz::Resampler> rs;
+  hdz::AntennaPrep prep;
+  uint64_t watch = 0;
   std::unique_lock<std::mutex> l(_bm);
   for (;;) {
-    _bcv.wait(l, [&] { return _b_job || _b_quit; });
-    if (!_b_job) return;
-    std::vector<std::complex<float>> &y = *_b_job;
+    _bcv.wait(l, [&] { return !_bq.empty() || _b_quit; });
+    if (_bq.empty()) return;
+    FBlock blk = std::move(_bq.front());
+    _bq.pop_front();
     l.unlock();
+    _bcv.notify_all();  // room for the DSP thread
     const auto t0 = std::chrono::steady_clock::now();
-    const size_t pairs = _iq_b.size() / 2;
-    _prep.process(_iq_b.data(), pairs);
-    y.resize(_rs_b->process(_iq_b.data(), pairs, y.data()));
+    if (!rs || blk.watch != watch) {
+      rs = std::make_unique<hdz::Resampler>(blk.shift);
+      rs->remove_dc();
+      prep = {};
+      watch = blk.watch;
+    }
+    {
+      std::lock_guard<std::mutex> f(_fqm);
+      if (!_fpool.empty()) {
+        blk.y_b = std::move(_fpool.back());
+        _fpool.pop_back();
+      }
+    }
+    const size_t pairs = blk.iq_b.size() / 2;
+    prep.process(blk.iq_b.data(), pairs);
+    blk.y_b.resize(pairs * hdz::Resampler::UP / hdz::Resampler::DOWN + 2);
+    rs->process(blk.iq_b.data(), pairs, blk.y_b.data());
+    blk.y_b.resize(blk.y.size());  // (the same count by construction; the front end reads this many of both)
+    std::vector<int16_t> iq_b = std::move(blk.iq_b);
+    queue_block(blk);
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     l.lock();
+    _bpool.push_back(std::move(iq_b));
     _b_busy_s += s;
-    _b_job = nullptr;
-    _bcv.notify_all();
   }
 }
 
@@ -555,7 +583,7 @@ void Radio::gain_bank() {
     const double a = _iq[i] / 16.0, q = _iq[i + 1] / 16.0;
     _lv_power += a * a + q * q;
   }
-  if (_rs_b)
+  if (_two)
     for (size_t i = 0; i + 1 < _iq_b.size(); i += 32) {
       const double a = _iq_b[i] / 16.0, q = _iq_b[i + 1] / 16.0;
       _lv_power_b += a * a + q * q;
@@ -844,7 +872,7 @@ void Radio::record_bank(const Bank &b) {
       return;
     }
     std::setvbuf(_rec, nullptr, _IOFBF, 1 << 20);
-    if (_rs_b && !(_rec_b = std::fopen((prefix + "-b.cs16").c_str(), "wb"))) {
+    if (_two && !(_rec_b = std::fopen((prefix + "-b.cs16").c_str(), "wb"))) {
       KP_LOGE("record: cannot open %s-b.cs16", prefix.c_str());
       std::fclose(_rec);
       _rec = nullptr;

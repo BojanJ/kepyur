@@ -2,7 +2,7 @@
 // trimmed to HDZero. Modes:
 //   scan   - tune R1..R8 in turn, keep the channels where the decoder locks (rules.h: list and next watch)
 //   watch  - decode one channel on five threads (six with two antennas: the second antenna's resampler is a
-//            helper of the DSP thread): the DSP thread resamples (40 -> 27 MS/s), the front-end thread
+//            stage of its own after the DSP thread): the DSP thread resamples (40 -> 27 MS/s), the front-end thread
 //            (pinned to the fastest core) finds and corrects each symbol, the equalizer thread turns the symbols
 //            into each frame's picture stream, the decode thread and its helper share the rows of the block
 //            decoder (picture stream -> RGBX frame, to the FrameSink). No single core keeps up with the whole
@@ -135,6 +135,7 @@ private:
   // front-end thread: 27 MS/s blocks from the DSP thread's resampler, one per bank
   struct FBlock {
     std::vector<std::complex<float>> y, y_b;  // y_b: antenna B, the same length (empty with one antenna)
+    std::vector<int16_t> iq_b;                // antenna B's bank, on its way to its resampler (_bq only)
     uint64_t watch;  // which watch it belongs to (a new one builds a new front end)
     double shift;    // where the carrier was before the resampler moved it to 0 Hz (the front end's offset)
   };
@@ -145,6 +146,7 @@ private:
   std::deque<FBlock> _fq;
   std::vector<std::vector<std::complex<float>>> _fpool;
   void recycle(FBlock &f);  // its buffers back to _fpool (under _fqm)
+  void queue_block(FBlock &blk);  // to the front end (drops the oldest when its queue is full)
   std::atomic<uint64_t> _fdropped{0}, _repins{0};  // _repins: times Android moved the front end off its core
   double _fload = 0;  // under _m
 
@@ -175,21 +177,25 @@ private:
 
   // DSP-thread state
   uint64_t _epoch_seen = ~0ull;
-  std::unique_ptr<hdz::Resampler> _rs, _rs_b;  // _rs_b: antenna B's (two antennas only), run by the helper below
-  hdz::AntennaPrep _prep;
+  std::unique_ptr<hdz::Resampler> _rs;
+  bool _two = false;  // this watch runs both antennas
   hdz::FrontEnd::FrameFn _on_cells;  // used by the equalizer thread
   uint64_t _watch_id = 0;
   uint32_t _rs_gen = ~0u;
   double _rs_shift = 0;
   std::vector<int16_t> _iq;  // the bank as int16 I, Q (LA value x 16, as .cs16 recordings)
   std::vector<int16_t> _iq_b;  // antenna B's
-  // antenna B's resampler: a helper thread, handed each bank's block and waited for before the block is queued
+  // antenna B's resampler: a thread between the DSP thread and the front end's queue. Blocks come with antenna A
+  // done and B's bank beside it. The DSP thread waits when this queue is full, it never drops: the two resamplers
+  // must see the same banks to stay in step (what is lost then is lost before both, in the bank queue).
+  static constexpr size_t kBQueue = 16;  // ~3 ms
   std::thread _dsp_b;
   std::mutex _bm;
   std::condition_variable _bcv;
-  std::vector<std::complex<float>> *_b_job = nullptr;  // under _bm: the block to fill; null once it is
-  bool _b_quit = false;                                // under _bm
-  double _b_busy_s = 0, _load_b = 0;                   // under _bm; under _m
+  std::deque<FBlock> _bq;
+  std::vector<std::vector<int16_t>> _bpool;
+  bool _b_quit = false;                // under _bm
+  double _b_busy_s = 0, _load_b = 0;   // under _bm; under _m
   GainControl _agc;
   double _gain_max = 0;      // the receiver's range (0: none, the gain stays where it is)
   double _lv_power = 0, _lv_power_b = 0;  // sum of I^2 + Q^2 over the stretch so far, each antenna
