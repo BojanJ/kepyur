@@ -77,8 +77,9 @@ std::vector<int16_t> tone(double hz, size_t pairs) {
   return iq;
 }
 
-std::vector<cf> resample(const std::vector<int16_t> &iq, size_t chunk) {
+std::vector<cf> resample(const std::vector<int16_t> &iq, size_t chunk, bool dc = false) {
   hdz::Resampler r(OFFSET);
+  if (dc) r.remove_dc();
   const size_t pairs = iq.size() / 2;
   std::vector<cf> out(pairs * 27 / 40 + 2 + pairs / chunk * 2);
   size_t n = 0;
@@ -130,6 +131,22 @@ void resampler() {
     const auto part = resample(iq, chunk);
     assert(part.size() == whole.size());
     for (size_t n = 0; n < whole.size(); n++) assert(std::abs(part[n] - whole[n]) <= 1e-6f);
+  }
+  // remove_dc: antenna B's offset (file units, 2026-11-24) under the tone is gone once blocks have been seen, the
+  // tone is left as it was, and chunking changes nothing
+  auto off = iq;
+  for (size_t i = 0; i < off.size(); i += 2) off[i] = int16_t(off[i] - 269), off[i + 1] = int16_t(off[i + 1] - 204);
+  const auto clean = resample(off, off.size(), true);
+  assert(clean.size() == whole.size());
+  float worst = 0, left = 0;
+  const auto with = resample(off, off.size());
+  for (size_t n = 65536; n < whole.size(); n++) worst = std::max(worst, std::abs(clean[n] - whole[n])), left = std::max(left, std::abs(with[n] - whole[n]));
+  std::printf("resampler: offset of %.4f left in the output, with remove_dc %.5f\n", left, worst);
+  assert(left > 0.009f && worst < 0.0005f);
+  for (size_t chunk : {size_t(1), size_t(1000), size_t(65536)}) {
+    const auto part = resample(off, chunk, true);
+    assert(part.size() == clean.size());
+    for (size_t n = 0; n < clean.size(); n++) assert(std::abs(part[n] - clean[n]) <= 1e-6f);
   }
 }
 
@@ -303,41 +320,21 @@ void datalink() {
   }
 }
 
-// AntennaPrep: B comes out 6 samples later, both antennas lose their DC, and chunking changes nothing.
+// AntennaPrep: B comes out 6 samples later, and chunking changes nothing.
 void antenna_prep() {
   const size_t n = 1000000;
-  {  // prep_delay: a pattern whose mean over any 4096 pairs is 0, so the DC tracker leaves it alone
-    std::vector<int16_t> a(2 * n, 0), b(2 * n);
-    for (size_t i = 0; i < n; i++) b[2 * i] = int16_t((i % 2 ? -1 : 1) * int(i / 2 % 1000 + 1)), b[2 * i + 1] = int16_t(-b[2 * i]);
-    const auto in = b;
+  std::vector<int16_t> b(2 * n);
+  for (size_t i = 0; i < n; i++) b[2 * i] = int16_t((i % 2 ? -1 : 1) * int(i / 2 % 1000 + 1)), b[2 * i + 1] = int16_t(-b[2 * i] + 7);
+  const auto in = b;
+  hdz::AntennaPrep().process(b.data(), n);
+  static_assert(hdz::AntennaPrep::SKEW == 6);
+  for (size_t i = 0; i < 12; i++) assert(b[i] == 0);
+  for (size_t i = 12; i < 2 * n; i++) assert(b[i] == in[i - 12]);
+  for (size_t chunk : {size_t(1), size_t(5), size_t(1000), size_t(65536)}) {
+    auto cb = in;
     hdz::AntennaPrep prep;
-    prep.process(a.data(), b.data(), n);
-    static_assert(hdz::AntennaPrep::SKEW == 6);
-    for (size_t i = 0; i < 12; i++) assert(b[i] == 0);
-    for (size_t i = 12; i < 2 * n; i++) assert(b[i] == in[i - 12]);
-    for (size_t i = 0; i < 2 * n; i++) assert(a[i] == 0);
-  }
-  // prep_dc: the adapter's offsets (file units, antenna A and B on 2026-11-24) under a signal
-  std::vector<int16_t> a(2 * n), b(2 * n);
-  for (size_t i = 0; i < n; i++) {
-    const int16_t sq = i % 2 ? -100 : 100;
-    a[2 * i] = 33, a[2 * i + 1] = 16, b[2 * i] = int16_t(-269 + sq), b[2 * i + 1] = int16_t(-204 - sq);
-  }
-  const auto a_in = a, b_in = b;
-  {
-    hdz::AntennaPrep prep;
-    prep.process(a.data(), b.data(), n);
-    double m[4] = {};
-    for (size_t i = 65536; i < n; i++) m[0] += a[2 * i], m[1] += a[2 * i + 1], m[2] += b[2 * i], m[3] += b[2 * i + 1];
-    for (double &v : m) v /= double(n - 65536);
-    std::printf("antenna_prep: means after 65536 pairs A %+.2f %+.2f B %+.2f %+.2f\n", m[0], m[1], m[2], m[3]);
-    for (double v : m) assert(std::abs(v) <= 1);
-  }
-  for (size_t chunk : {size_t(1), size_t(1000), size_t(65536)}) {  // prep_chunks
-    auto ca = a_in, cb = b_in;
-    hdz::AntennaPrep prep;
-    for (size_t at = 0; at < n; at += chunk) prep.process(&ca[2 * at], &cb[2 * at], std::min(chunk, n - at));
-    assert(ca == a && cb == b);
+    for (size_t at = 0; at < n; at += chunk) prep.process(&cb[2 * at], std::min(chunk, n - at));
+    assert(cb == b);
   }
 }
 

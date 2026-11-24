@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The radio's scan and watch through hdz_sim (a recording played back as a tunable adapter, real time).
 usage: check_sim.py HDZ_SIM"""
-import json, os, select, subprocess, sys, time
+import json, os, select, subprocess, sys, tempfile, time
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..')
 REC = os.path.join(ROOT, 'spike', 'rec')
@@ -9,7 +9,7 @@ FRAME = 960 * 720 * 4
 
 
 def run(sim, rec, args, seconds, **more_env):
-    env = dict(os.environ, HDZ_SIM_FILE=os.path.join(REC, rec), HDZ_SIM_CENTRE='5660e6', **more_env)
+    env = dict(os.environ, HDZ_SIM_FILE=os.path.join(REC, rec), **dict({'HDZ_SIM_CENTRE': '5660e6'}, **more_env))
     p = subprocess.Popen([sim] + args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     out = bytearray()
     t_first = t_last = None  # when the first and the last whole frame had arrived (start-up time does not count)
@@ -77,6 +77,32 @@ def main():
     k = st['link']
     check(k['fc'] == 'BTFL' and (k['cols'], k['rows']) == (50, 18) and k['packets'] >= 500,
           'drone recording: FC %s, OSD %d x %d, %d packets (%d bad)' % (k['fc'], k['cols'], k['rows'], k['packets'], k['bad']), st)
+
+    # two antennas: the simulator plays REC-b.cs16 beside REC.cs16 as the adapter's second path
+    two = 'ab-r2-bench-g30'  # R2, still, 3 m with things in between: antenna A alone decodes nothing
+    if all(os.path.exists(os.path.join(REC, two + e)) for e in ('.cs16', '-b.cs16')):
+        with tempfile.TemporaryDirectory() as tmp:
+            pre = os.path.join(tmp, 'rec')
+            st, _, _ = run(sim, two + '.cs16', ['--watch', '5695', '--antennas', '2', '--record', '1', pre], 8, HDZ_SIM_CENTRE='5695e6')
+            size = [os.path.getsize(pre + e) if os.path.exists(pre + e) else -1 for e in ('.cs16', '-b.cs16')]
+            meta = json.load(open(pre + '.json')) if os.path.exists(pre + '.json') else {}
+        v = st['video']
+        # (the 3 s the simulator loops has a seam, and the start is not counted out: 60 a second would be 480)
+        check(st.get('antennas') == 2 and v['frames'] >= 360 and st.get('fe_dropped') == 0 and st['dropped'] == 0,
+              'two antennas on R2: %d frames in 8 s, evm %.1f dB, front end dropped %s, usb %d'
+              % (v['frames'], v['evm_db'], st.get('fe_dropped'), st['dropped']), st)
+        check(size[0] == size[1] == 4 * meta.get('samples', 0) > 0 and meta.get('antennas') == 2,
+              'recorded both antennas: %s bytes, json %s' % (size, meta), st)
+        st, _, _ = run(sim, two + '.cs16', ['--watch', '5695', '--antennas', '1'], 8, HDZ_SIM_CENTRE='5695e6')
+        check(st.get('antennas') == 1 and st['video']['frames'] < 60,
+              'the same with one antenna: %d frames' % st['video']['frames'], st)
+    else:
+        print('skip two antennas: no', two)
+    # an adapter (here: a recording) with one path, asked for two: one antenna, as ever
+    st, _, _ = run(sim, 'r1-g12.cs16', ['--watch', '5658', '--antennas', '2'], 6)
+    v = st['video']
+    check(st.get('antennas') == 1 and v['locked'] and v['fps'] >= 50,
+          'two antennas asked of an adapter with one path: antennas %s, locked, %.0f fps' % (st.get('antennas'), v['fps']), st)
 
 
 if __name__ == '__main__':

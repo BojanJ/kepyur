@@ -18,6 +18,7 @@ int main(int argc, char **argv) {
   if (!f || (argc > 4 && !fb)) return 1;
   std::vector<int16_t> bank(2 * B), bank_b(2 * B);
   hdz::Resampler rs(off), rs_b(off);
+  if (fb) rs.remove_dc(), rs_b.remove_dc();
   hdz::AntennaPrep prep;
   hdz::FrontEnd fe(off, 8, fb ? 2 : 1);
   struct Block {
@@ -35,7 +36,7 @@ int main(int argc, char **argv) {
       Block k;
       k.y.resize(B * 27 / 40 + 2);
       if (fb) {
-        prep.process(bank.data(), bank_b.data(), B);
+        prep.process(bank_b.data(), B);
         k.y_b.resize(k.y.size());
         k.y_b.resize(rs_b.process(bank_b.data(), B, k.y_b.data()));
       }

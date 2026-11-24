@@ -199,7 +199,9 @@ FrontEnd::FrontEnd(double offset_hz, int avg_cycles, int antennas)
       cr_(N),
       ci_(N),
       pow_bins_(N),
-      cells_(STREAM) {}
+      cells_(STREAM) {
+  if (ants_ == 2) rs_.remove_dc(), rs_b_.remove_dc();  // (push only: push_resampled's caller has its own resamplers)
+}
 
 void FrontEnd::push(const int16_t *iq, size_t pairs, const FrameFn &on_frame, const int16_t *iq_b) {
   assert((iq_b != nullptr) == (ants_ == 2));

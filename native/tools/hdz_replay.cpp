@@ -149,7 +149,7 @@ int replay(const Args &a) {
         left = got = got_b;  // this last piece, then stop
         if (!got) break;
       }
-      prep.process(buf.data(), buf_b.data(), got);
+      prep.process(buf_b.data(), got);
     }
     const int16_t *b = in_b ? buf_b.data() : nullptr;
     const auto t0 = std::chrono::steady_clock::now();
@@ -188,7 +188,7 @@ int bench(const Args &a) {
     if (!in_b) die("cannot open ", a.b);
     iq_b = load(in_b, a.b);
     iq.resize(std::min(iq.size(), iq_b.size())), iq_b.resize(iq.size());
-    hdz::AntennaPrep().process(iq.data(), iq_b.data(), iq.size() / 2);  // (not timed: the radio does it as it unpacks)
+    hdz::AntennaPrep().process(iq_b.data(), iq.size() / 2);
   }
   const size_t pairs = iq.size() / 2;
   double best = 1e30;

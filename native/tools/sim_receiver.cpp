@@ -1,6 +1,7 @@
 // A stand-in for wsdr::Receiver that plays a recording back as a live, tunable 8812BU (hdz_sim only).
 // The recording's VTX stays at its real frequency: tuning elsewhere moves it in the band, and a step far
-// from it shows only noise. Bank pacing is real time. Env: HDZ_SIM_FILE (.cs16, 40 MS/s), HDZ_SIM_CENTRE (Hz, the
+// from it shows only noise. Bank pacing is real time. If the recording has a twin NAME-b.cs16 (the adapter's second
+// antenna), that is played as path B of each word and the adapter has two paths. Env: HDZ_SIM_FILE (.cs16, 40 MS/s), HDZ_SIM_CENTRE (Hz, the
 // recording's hardware centre; default 5660e6, R1 as spike/rec records it), HDZ_SIM_JAM_S (seconds after the first
 // start at which the stream jams as the chip's send path does on a Quest 3S: no more banks, restarts that fail,
 // then Error; a new open() streams again), HDZ_SIM_JAM_OPENS (that many opens after the jam jam at once too).
@@ -34,6 +35,7 @@ const char *rx_state_name(RxState s) {
 namespace {
 struct Sim {
   std::vector<int16_t> rec;  // I,Q (value << 4)
+  std::vector<int16_t> rec_b;  // the second antenna's, the same length, or empty
   size_t pos = 0;
   double rec_centre = 5660e6;
 };
@@ -68,6 +70,13 @@ void Receiver::open(uint16_t pid, const RxSettings &initial, int, const std::str
   g_sim->rec.resize(bytes / 2);
   if (std::fread(g_sim->rec.data(), 2, g_sim->rec.size(), fp) != g_sim->rec.size()) throw std::runtime_error("short read");
   std::fclose(fp);
+  std::string twin = f;
+  if (twin.size() > 5 && twin.compare(twin.size() - 5, 5, ".cs16") == 0) twin.insert(twin.size() - 5, "-b");
+  if (FILE *fb = twin != f ? std::fopen(twin.c_str(), "rb") : nullptr) {
+    g_sim->rec_b.resize(g_sim->rec.size());
+    if (std::fread(g_sim->rec_b.data(), 2, g_sim->rec_b.size(), fb) != g_sim->rec_b.size()) g_sim->rec_b.clear();
+    std::fclose(fb);
+  }
   if (const char *c = std::getenv("HDZ_SIM_CENTRE")) g_sim->rec_centre = std::atof(c);
   _set = initial;
   _caps = {};
@@ -75,6 +84,7 @@ void Receiver::open(uint16_t pid, const RxSettings &initial, int, const std::str
   _caps.superspeed = std::getenv("HDZ_SIM_USB2") == nullptr;
   _caps.chip = "SIM (recording)";
   _caps.min_rate_sel = _caps.superspeed ? 1 : 4;
+  _caps.paths = g_sim->rec_b.empty() ? 1 : 2;
   _open = true;
   set_state(RxState::Starting);
 }
@@ -116,8 +126,15 @@ RxStatus Receiver::status() const {
 }
 
 void Receiver::worker() {
-  std::mt19937 rng(7);
-  std::normal_distribution<float> nd(0, 1);
+  // a little noise so empty steps have a floor: drawn once (a draw per sample kept the loop under real time)
+  std::vector<float> noise(1 << 16);
+  {
+    std::mt19937 rng(7);
+    std::normal_distribution<float> nd(0, 3);
+    for (float &v : noise) v = nd(rng);
+  }
+  uint32_t nz = 0;
+  const auto la = [](float v) { return static_cast<uint64_t>((static_cast<int>(v + 2048.5f) - 2048) & 0xFFF); };  // rounded
   const size_t N = Stream8822b::kBankSamples;
   std::vector<uint8_t> bank(N * 8);
   uint64_t seq = 0;
@@ -174,7 +191,7 @@ void Receiver::worker() {
                                   static_cast<float>(std::sin(2 * M_PI * move / 40e6)));
     std::complex<float> lo(static_cast<float>(std::cos(ph)), static_cast<float>(std::sin(ph)));
     for (size_t i = 0; i < N; i++) {
-      float re = 0, im = 0;
+      float re = 0, im = 0, re_b = 0, im_b = 0;
       for (int k = 0; k < dec; k++) {
         const size_t p = g_sim->pos;
         g_sim->pos = (g_sim->pos + 2) % g_sim->rec.size();
@@ -183,14 +200,18 @@ void Receiver::worker() {
           const auto y = x * lo;
           re += y.real();
           im += y.imag();
+          if (!g_sim->rec_b.empty()) {
+            const auto yb = std::complex<float>(g_sim->rec_b[p] / 16.f, g_sim->rec_b[p + 1] / 16.f) * lo;
+            re_b += yb.real();
+            im_b += yb.imag();
+          }
         }
         lo *= rot;
       }
-      re = re / dec + 3 * nd(rng);  // a little noise so empty steps have a floor
-      im = im / dec + 3 * nd(rng);
-      const uint64_t li = static_cast<uint64_t>(static_cast<int>(std::lround(re)) & 0xFFF);
-      const uint64_t lq = static_cast<uint64_t>(static_cast<int>(std::lround(im)) & 0xFFF);
-      const uint64_t w = li | (lq << 12);
+      nz += 2;
+      const uint64_t li = la(re / dec + noise[nz & 0xFFFF]), lq = la(im / dec + noise[(nz + 1) & 0xFFFF]);
+      // (path B at [47:24] as the 8812BU sends it, without the noise: the recording has its own)
+      const uint64_t w = li | (lq << 12) | (la(re_b / dec) << 24) | (la(im_b / dec) << 36);
       std::memcpy(bank.data() + 8 * i, &w, 8);
     }
     ph = std::arg(lo);

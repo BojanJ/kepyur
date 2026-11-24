@@ -26,6 +26,14 @@ void mix(const int16_t *__restrict iq, const float *__restrict cr, const float *
   }
 }
 
+// the same with (di, dq) taken off the input first
+void mix_dc(const int16_t *__restrict iq, const float *__restrict cr, const float *__restrict ci, float *__restrict xr, float *__restrict xi, int n, float di, float dq) {
+  for (int i = 0; i < n; i++) {
+    const float a = float(iq[2 * i]) - di, b = float(iq[2 * i + 1]) - dq;
+    xr[i] = a * cr[i] - b * ci[i], xi[i] = a * ci[i] + b * cr[i];
+  }
+}
+
 }  // namespace
 
 void ramp(float *__restrict cr, float *__restrict ci, int n, double a, double b) {
@@ -67,7 +75,19 @@ size_t Resampler::process(const int16_t *iq, size_t pairs, std::complex<float> *
     const size_t at = n_ % BLOCK, m = std::min({pairs, size_t(BLOCK - at), size_t(TAPS - 1 + BLOCK - fill_)});
     if (at == 0)  // the oscillator for the next BLOCK inputs, from the exact phase: it does not drift
       ramp(osc_r_.data(), osc_i_.data(), BLOCK, 2 * M_PI * std::fmod(cycles_per_sample_ * double(n_), 1.0), 2 * M_PI * cycles_per_sample_);
-    mix(iq, &osc_r_[at], &osc_i_[at], &re_[fill_], &im_[fill_], int(m));
+    if (dc_) {
+      if (at == 0 && n_) {  // a whole BLOCK has been summed
+        const int k = std::min(++dc_blocks_, 64);
+        mean_i_ += (double(sum_i_) / BLOCK - mean_i_) / k, mean_q_ += (double(sum_q_) / BLOCK - mean_q_) / k;
+        sum_i_ = sum_q_ = 0, dc_blocks_ = k;
+      }
+      int32_t a = 0, b = 0;  // I + Q and I - Q over the flat I, Q, I, Q (as a loop over pairs it does not vectorise)
+      for (int k = 0; k < 2 * int(m); k++) a += iq[k], b += k & 1 ? -iq[k] : iq[k];
+      sum_i_ += (a + b) / 2, sum_q_ += (a - b) / 2;
+      mix_dc(iq, &osc_r_[at], &osc_i_[at], &re_[fill_], &im_[fill_], int(m), float(mean_i_), float(mean_q_));
+    } else {
+      mix(iq, &osc_r_[at], &osc_i_[at], &re_[fill_], &im_[fill_], int(m));
+    }
     fill_ += int(m), n_ += m, iq += 2 * m, pairs -= m;
     // every output whose newest input has arrived: TAPS inputs ending there, through its polyphase branch
     for (; t_ / UP < fill_; t_ += DOWN) {
@@ -93,28 +113,8 @@ size_t Resampler::process(const int16_t *iq, size_t pairs, std::complex<float> *
   return n_out;
 }
 
-void AntennaPrep::Dc::run(int16_t *x, size_t pairs) {
-  while (pairs) {
-    const int n = int(std::min<size_t>(pairs, size_t(BLOCK - fill)));
-    int32_t a = 0, b = 0;  // (32 bits hold a block's sum: 4096 x 32768; with 64 the loop does not vectorise)
-    const int32_t di = ei, dq = eq;
-    // (sums and subtraction apart, both over the flat I, Q, I, Q: as loops over pairs they do not vectorise)
-    for (int k = 0; k < 2 * n; k++) a += x[k], b += k & 1 ? -x[k] : x[k];  // I + Q and I - Q
-    a = (a + b) / 2, b = a - b;
-    for (int k = 0; k < 2 * n; k++) x[k] = int16_t(std::clamp(int32_t(x[k]) - (k & 1 ? dq : di), -32768, 32767));
-    si += a, sq += b, fill += n, x += 2 * n, pairs -= size_t(n);
-    if (fill == BLOCK) {
-      const int k = std::min(++blocks, 64);
-      mi += (double(si) / BLOCK - mi) / k, mq += (double(sq) / BLOCK - mq) / k;
-      ei = int(std::lround(mi)), eq = int(std::lround(mq));
-      si = sq = 0, fill = 0;
-      if (blocks > 64) blocks = 64;
-    }
-  }
-}
-
-void AntennaPrep::process(int16_t *a, int16_t *b, size_t pairs) {
-  // B through a delay line of SKEW pairs: what was held comes out first, the chunk's last pairs are held
+void AntennaPrep::process(int16_t *b, size_t pairs) {
+  // a delay line of SKEW pairs: what was held comes out first, the chunk's last pairs are held
   int16_t tail[2 * SKEW];
   if (pairs >= SKEW) {
     std::copy(b + 2 * (pairs - SKEW), b + 2 * pairs, tail);
@@ -127,8 +127,6 @@ void AntennaPrep::process(int16_t *a, int16_t *b, size_t pairs) {
     std::copy(held_ + 2 * pairs, held_ + 2 * SKEW, held_);
     std::copy(tail, tail + 2 * pairs, held_ + 2 * (SKEW - pairs));
   }
-  dc_[0].run(a, pairs);
-  dc_[1].run(b, pairs);
 }
 
 }  // namespace hdz

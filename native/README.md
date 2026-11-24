@@ -269,7 +269,7 @@ What changed:
 ## Radio: hdz_live and hdz_sim
 
 ```
-hdz_live [--scan | --watch MHZ] [--frames] [--gain DB|auto] [--record SECONDS PREFIX] [-v]
+hdz_live [--scan | --watch MHZ] [--antennas 1|2] [--frames] [--gain DB|auto] [--record SECONDS PREFIX] [-v]
 HDZ_SIM_FILE=spike/rec/r1-g12.cs16 [HDZ_SIM_CENTRE=5660e6] hdz_sim ...     # the same, against a recording
 hdz_live --scan --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 960x720 -framerate 60 -fflags nobuffer -i -
 ```
@@ -284,6 +284,16 @@ front-end thread (pinned to the core with the highest max frequency) finds and c
 taken, `decode_rows`; `decode_load` is the decode thread's time per frame). Each queue drops its oldest entry when full
 (`fe_dropped`, `eq_dropped`, `decode_dropped`), never waits; after a dropped batch of symbols the equalizer gives
 up the frame in progress and waits for the next frame start.
+
+`--antennas 2` (`Radio::set_antennas`, from the next watch on; default 1): both of the adapter's antennas, combined
+per carrier (Two antennas, below). The DSP thread unpacks both antennas from each bank and hands B to a sixth
+thread (its delay and resampler) while it resamples A, and waits for it: the front end gets the two as one block.
+The gain follows the stronger antenna. Status: `antennas` (what the watch runs: an adapter with one path runs 1
+and the log says so), `resample_b` (the sixth thread's load; `dsp_load` then includes the wait for it), `level_a`,
+`level_b` (`level` is the larger). `--record` also writes `PREFIX-b.cs16`, as the adapter sent it, for
+`hdz_replay PREFIX.cs16 --b PREFIX-b.cs16`. The scan still listens on antenna A alone. `hdz_sim` plays a
+recording's `-b.cs16` twin as the second antenna; through it `ab-r2-bench-g30` (R2,
+`HDZ_SIM_CENTRE=5695e6 hdz_sim --watch 5695 --antennas 2`) gives 60 fps where one antenna gives none (ctest `sim`).
 
 `spike/rec/radio-r1.cs16` (2026-11-20, VTX on R1 at about 3 m, recorded by `hdz_live --watch 5658 --record 2`, i.e.
 through kepyur's wifi-sdr branch, not `wsdr_probe`): `hdz_replay --offset -2e6` gives 119 frames, dropped 0, evm
@@ -466,9 +476,12 @@ real FC (the layouts are the firmware's and the goggles'); the Betaflight font o
 The RTL8812BU sends both of its antennas (path A, path B) in every sample word; one antenna is what everything
 above uses. `FrontEnd(offset, avg, 2)` / `hdz_replay --b` decode the two together:
 
-- `AntennaPrep` (resample.h): B delayed by 6 samples (it leads A by 5.9, wifi-sdr FINDINGS) and the DC taken out of
-  both. B's DC is ~21 LSB against A's 2.4, 12 dB over one carrier; on a channel tuned without a shift (R2) it fills
-  the empty centre and antenna B alone never locks.
+- `AntennaPrep` (resample.h): B delayed by 6 samples (it leads A by 5.9, wifi-sdr FINDINGS).
+  `Resampler::remove_dc()` takes the offset out of each antenna in the mixer (the mean of each 4096 samples, a
+  running mean of 64 of them): B's is ~21 LSB against A's 2.4, 12 dB over one carrier; on a channel tuned without
+  a shift (R2) it fills the empty centre and antenna B alone never locks. (First built as a pass of its own over
+  the samples, which cost a third of a resampler; in the mixer it is 6 % of one, `--bench` resample 0.486 → 0.518 s
+  for the two.)
 - Both antennas hear the same transmitter through the same receiver clock, so timing, carrier and pilot phase are
   common: one set of loops, driven by the sum of both antennas' prefix correlation and continual pilots (each pilot
   over its own antenna's reference). A second resampler, ring, FFT and channel window for B.

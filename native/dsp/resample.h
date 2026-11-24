@@ -16,6 +16,10 @@ class Resampler {
  public:
   // offset_hz: where the carrier sits in the input; the output has it at 0 Hz.
   explicit Resampler(double offset_hz);
+  // Take the input's offset out before the mixer: the mean of each whole BLOCK of inputs, as a running mean of the
+  // last 64, comes off the blocks after it. For two antennas (the 8812BU's path B has ~21 LSB, 12 dB over one
+  // carrier: on a channel tuned without a shift it fills the signal's empty centre). Call before the first process.
+  void remove_dc() { dc_ = true; }
   // Shift by -offset_hz, scale by 1 / 32768, resample by 27 / 40. `out` must hold pairs * 27 / 40 + 2 values.
   // State carries across calls: any chunking gives the same output. Returns the number of values written.
   size_t process(const int16_t *iq, size_t pairs, std::complex<float> *out);
@@ -31,26 +35,20 @@ class Resampler {
   std::vector<float> osc_r_, osc_i_;         // mixer: exp(2 pi i cycles_per_sample n) for the inputs of this BLOCK
   double cycles_per_sample_;
   uint64_t n_ = 0;                           // input samples so far
+  bool dc_ = false;
+  int32_t sum_i_ = 0, sum_q_ = 0;            // remove_dc: this BLOCK's inputs so far (4096 x 32768 fits)
+  double mean_i_ = 0, mean_q_ = 0;           // what comes off now
+  int dc_blocks_ = 0;
 };
 
-// Two-antenna input (the 8812BU's path A and path B): B delayed to line up with A, and each antenna's DC taken out
-// (B's is ~21 LSB, 12 dB over one carrier: on a channel tuned without a shift it fills the signal's empty centre).
+// Two-antenna input (the 8812BU's path A and path B): B delayed to line up with A.
 class AntennaPrep {
  public:
   static constexpr int SKEW = 6;  // samples B leads A at 40 MS/s (wifi-sdr FINDINGS: 5.9)
-  // In place, int16 I, Q pairs. State carries across calls: any chunking gives the same output.
-  void process(int16_t *a, int16_t *b, size_t pairs);
+  // In place, int16 I, Q pairs of antenna B. State carries across calls: any chunking gives the same output.
+  void process(int16_t *b, size_t pairs);
 
  private:
-  struct Dc {  // the mean of whole blocks of BLOCK samples, counted from the first: a running mean of the last 64
-    static constexpr int BLOCK = 4096;
-    int64_t si = 0, sq = 0;
-    double mi = 0, mq = 0;
-    int ei = 0, eq = 0;  // what is subtracted now
-    int fill = 0, blocks = 0;
-    void run(int16_t *x, size_t pairs);
-  };
-  Dc dc_[2];
   int16_t held_[2 * SKEW] = {};  // B's last SKEW pairs, still to come out
 };
 

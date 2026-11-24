@@ -1,7 +1,8 @@
 // kepyur-hd radio: one RTL8812BU (wifi-sdr Receiver) + a DSP thread + decode threads. Copied from kepyur's radio,
 // trimmed to HDZero. Modes:
 //   scan   - tune R1..R8 in turn, keep the channels where the decoder locks (rules.h: list and next watch)
-//   watch  - decode one channel on five threads: the DSP thread resamples (40 -> 27 MS/s), the front-end thread
+//   watch  - decode one channel on five threads (six with two antennas: the second antenna's resampler is a
+//            helper of the DSP thread): the DSP thread resamples (40 -> 27 MS/s), the front-end thread
 //            (pinned to the fastest core) finds and corrects each symbol, the equalizer thread turns the symbols
 //            into each frame's picture stream, the decode thread and its helper share the rows of the block
 //            decoder (picture stream -> RGBX frame, to the FrameSink). No single core keeps up with the whole
@@ -24,6 +25,7 @@
 #include <vector>
 
 #include "hdz.h"
+#include "resample.h"
 #include "rules.h"
 
 namespace wsdr {
@@ -57,6 +59,9 @@ public:
   // from kGainStart; 0 .. 49 = fixed, dB; < 0 = the chip's AGC (debug only: its steps upset the equaliser).
   static constexpr double kGainAuto = 999, kGainStart = 12;
   void set_gain(double db);
+  // 1 (the default): antenna A. 2: both of the adapter's antennas, combined carrier by carrier (an adapter with
+  // one path runs 1 and says so in the log). From the next watch on.
+  void set_antennas(int n);
   // Debug: save the next `seconds` of watched IQ as PREFIX.cs16 + PREFIX.json (hdz_replay reads them).
   void record(double seconds, const std::string &prefix);
 
@@ -80,6 +85,7 @@ private:
   void tune(double hz);
   void handle_watch(Bank &b);
   void record_bank(const Bank &b);
+  void resample_b_loop();
   void gain_bank();  // DSP thread: the level of the bank in _iq, and the gain that follows it
   void handle_scan(Bank &b);
   void scan_step_done();
@@ -100,10 +106,13 @@ private:
   double _watch_hz = 0, _req_hz = 0;
   double _gain_db = kGainAuto;
   double _gain_now = kGainStart, _level_rms = 0;  // status: the gain in use, the level of the last stretch
+  double _level_a = 0, _level_b = 0;              // each antenna's (two antennas; _level_rms is the larger)
+  int _ants_req = 1, _paths = 1;                  // set_antennas; what the adapter has
+  std::atomic<int> _ants{1};                      // what the watch runs (DSP thread writes)
   // recording (DSP thread writes; the request is under _m)
   double _rec_req_s = 0;
   std::string _rec_req_prefix;
-  FILE *_rec = nullptr;
+  FILE *_rec = nullptr, *_rec_b = nullptr;  // _rec_b: antenna B, beside it as PREFIX-b.cs16
   std::string _rec_prefix;
   uint64_t _rec_left = 0, _rec_samples = 0;
   double _rec_fs = 0, _rec_centre = 0, _rec_shift = 0;
@@ -125,7 +134,7 @@ private:
 
   // front-end thread: 27 MS/s blocks from the DSP thread's resampler, one per bank
   struct FBlock {
-    std::vector<std::complex<float>> y;
+    std::vector<std::complex<float>> y, y_b;  // y_b: antenna B, the same length (empty with one antenna)
     uint64_t watch;  // which watch it belongs to (a new one builds a new front end)
     double shift;    // where the carrier was before the resampler moved it to 0 Hz (the front end's offset)
   };
@@ -135,6 +144,7 @@ private:
   std::condition_variable _fqcv;
   std::deque<FBlock> _fq;
   std::vector<std::vector<std::complex<float>>> _fpool;
+  void recycle(FBlock &f);  // its buffers back to _fpool (under _fqm)
   std::atomic<uint64_t> _fdropped{0}, _repins{0};  // _repins: times Android moved the front end off its core
   double _fload = 0;  // under _m
 
@@ -165,15 +175,24 @@ private:
 
   // DSP-thread state
   uint64_t _epoch_seen = ~0ull;
-  std::unique_ptr<hdz::Resampler> _rs;
+  std::unique_ptr<hdz::Resampler> _rs, _rs_b;  // _rs_b: antenna B's (two antennas only), run by the helper below
+  hdz::AntennaPrep _prep;
   hdz::FrontEnd::FrameFn _on_cells;  // used by the equalizer thread
   uint64_t _watch_id = 0;
   uint32_t _rs_gen = ~0u;
   double _rs_shift = 0;
   std::vector<int16_t> _iq;  // the bank as int16 I, Q (LA value x 16, as .cs16 recordings)
+  std::vector<int16_t> _iq_b;  // antenna B's
+  // antenna B's resampler: a helper thread, handed each bank's block and waited for before the block is queued
+  std::thread _dsp_b;
+  std::mutex _bm;
+  std::condition_variable _bcv;
+  std::vector<std::complex<float>> *_b_job = nullptr;  // under _bm: the block to fill; null once it is
+  bool _b_quit = false;                                // under _bm
+  double _b_busy_s = 0, _load_b = 0;                   // under _bm; under _m
   GainControl _agc;
   double _gain_max = 0;      // the receiver's range (0: none, the gain stays where it is)
-  double _lv_power = 0;      // sum of I^2 + Q^2 over the stretch so far
+  double _lv_power = 0, _lv_power_b = 0;  // sum of I^2 + Q^2 over the stretch so far, each antenna
   int _lv_banks = 0;
   // scan
   size_t _step = 0;

@@ -13,6 +13,7 @@
 #include "log.h"
 #include "receiver.h"
 #include "stream88xx.h"
+#include "stream_cu.h"
 
 #include <sys/resource.h>
 #include <unistd.h>
@@ -54,6 +55,21 @@ void unpack(const std::vector<uint8_t> &data, std::vector<int16_t> &out) {
     std::memcpy(&w, p + 8 * i, 8);
     out[2 * i] = static_cast<int16_t>(wsdr::la_i(w) * 16);
     out[2 * i + 1] = static_cast<int16_t>(wsdr::la_q(w) * 16);
+  }
+}
+
+// The same with path B beside it: the 8812BU's word carries both antennas (wifi-sdr stream_cu.h).
+void unpack2(const std::vector<uint8_t> &data, std::vector<int16_t> &a, std::vector<int16_t> &b) {
+  const size_t ns = data.size() / 8;
+  a.resize(2 * ns), b.resize(2 * ns);
+  const uint8_t *p = data.data();
+  for (size_t i = 0; i < ns; i++) {
+    uint64_t w;
+    std::memcpy(&w, p + 8 * i, 8);
+    a[2 * i] = static_cast<int16_t>(wsdr::la_i(w) * 16);
+    a[2 * i + 1] = static_cast<int16_t>(wsdr::la_q(w) * 16);
+    b[2 * i] = static_cast<int16_t>(wsdr::path_b_i(w, false) * 16);
+    b[2 * i + 1] = static_cast<int16_t>(wsdr::path_b_q(w, false) * 16);
   }
 }
 }  // namespace
@@ -100,6 +116,7 @@ void Radio::open(int fd) {
     std::lock_guard<std::mutex> l(_m);
     _superspeed = caps.superspeed;
     _gain_max = caps.gain_max;
+    _paths = caps.paths;
     _chip = caps.chip;
     _open = true;
     _mode = Mode::Idle;
@@ -115,6 +132,8 @@ void Radio::open(int fd) {
   _edropped = 0;
   _stop = false;
   _rx = std::move(rx);
+  _b_quit = false;
+  _dsp_b = std::thread([this] { resample_b_loop(); });
   _dsp = std::thread([this] { dsp_loop(); });
   _frontend = std::thread([this] { frontend_loop(); });
   _equalizer = std::thread([this] { equalize_loop(); });
@@ -154,6 +173,12 @@ void Radio::close() {
     _rx->stop();
   }
   if (_dsp.joinable()) _dsp.join();
+  {
+    std::lock_guard<std::mutex> l(_bm);
+    _b_quit = true;
+  }
+  _bcv.notify_all();
+  if (_dsp_b.joinable()) _dsp_b.join();
   _fqcv.notify_all();
   if (_frontend.joinable()) _frontend.join();
   {
@@ -173,10 +198,9 @@ void Radio::close() {
     _dq.clear();
   }
   _rs.reset();
-  if (_rec) {
-    std::fclose(_rec);
-    _rec = nullptr;
-  }
+  _rs_b.reset();
+  for (FILE **f : {&_rec, &_rec_b})
+    if (*f) std::fclose(*f), *f = nullptr;
   if (_rx) {
     _rx->close();
     _rx.reset();
@@ -259,6 +283,11 @@ void Radio::set_gain(double db) {
   _gain_db = db;
 }
 
+void Radio::set_antennas(int n) {
+  std::lock_guard<std::mutex> l(_m);
+  _ants_req = n == 2 ? 2 : 1;
+}
+
 void Radio::record(double seconds, const std::string &prefix) {
   std::lock_guard<std::mutex> l(_m);
   _rec_req_s = seconds;
@@ -332,13 +361,14 @@ void Radio::dsp_loop() {
     if (fresh) {
       // a mode change: set the radio up for it (a new watch builds a new resampler and front end)
       _rs.reset();
+      _rs_b.reset();
       _rs_gen = ~0u;
       _agc = GainControl(kGainStart, _gain_max);
-      _lv_power = 0;
+      _lv_power = _lv_power_b = 0;
       _lv_banks = 0;
       {
         std::lock_guard<std::mutex> l(_fqm);
-        for (auto &f : _fq) _fpool.push_back(std::move(f.y));
+        for (auto &f : _fq) recycle(f);
         _fq.clear();
       }
       {
@@ -384,21 +414,28 @@ void Radio::dsp_loop() {
     const int64_t t = now_ms();
     if (t - _load_t0_ms >= 1000) {
       note_faults(_rx->status());
+      double busy_b;
+      {
+        std::lock_guard<std::mutex> l(_bm);
+        busy_b = _b_busy_s;
+        _b_busy_s = 0;
+      }
       std::lock_guard<std::mutex> l(_m);
       _load = _busy_s / ((t - _load_t0_ms) / 1000.0);
+      _load_b = busy_b / ((t - _load_t0_ms) / 1000.0);
       _busy_s = 0;
       _load_t0_ms = t;
       if (++_status_ticks % 5 == 0 && _mode == Mode::Watch)
-        KP_LOGI("status: watch %.1f MHz, cpu resample %.0f%% front end %.0f%% equalize %.0f%% decode %.0f%%, dropped "
+        KP_LOGI("status: watch %.1f MHz, antennas %d, cpu resample %.0f%% resample b %.0f%% front end %.0f%% equalize %.0f%% decode %.0f%%, dropped "
                 "usb %llu front end %llu equalize %llu decode %llu, restarts %llu, reopens %llu, re-pins %llu, %s carrier %.0f Hz "
-                "clock %.1f ppm evm %.1f dB, frames %llu dropped %llu, fps %.0f, gain %.0f dB level %.0f",
-                _watch_hz / 1e6, _load * 100, _fload * 100, _eload * 100, _dload * 100,
+                "clock %.1f ppm evm %.1f dB, frames %llu dropped %llu, fps %.0f, gain %.0f dB level %.0f (a %.0f b %.0f)",
+                _watch_hz / 1e6, _ants.load(), _load * 100, _load_b * 100, _fload * 100, _eload * 100, _dload * 100,
                 (unsigned long long)_dropped.load(), (unsigned long long)_fdropped.load(),
                 (unsigned long long)_edropped.load(), (unsigned long long)_ddropped.load(),
                 (unsigned long long)(_rx ? _rx->status().restarts : 0), (unsigned long long)_reopens.load(),
                 (unsigned long long)_repins.load(),
                 _vstat.locked ? "locked" : "searching", _vstat.carrier_hz, _vstat.clock_ppm, _vstat.evm_db,
-                (unsigned long long)_vstat.frames, (unsigned long long)_vstat.dropped, _fps, _gain_now, _level_rms);
+                (unsigned long long)_vstat.frames, (unsigned long long)_vstat.dropped, _fps, _gain_now, _level_rms, _level_a, _level_b);
     }
   }
 }
@@ -414,9 +451,26 @@ void Radio::handle_watch(Bank &b) {
   if (!_rs || b.shift_hz != _rs_shift) {
     // the carrier sits at shift_hz (requested - hardware centre) in the samples
     _rs = std::make_unique<hdz::Resampler>(b.shift_hz);
+    _rs_b.reset();
     _rs_shift = b.shift_hz;
     _watch_id++;
-    KP_LOGI("radio: watching, carrier at %+.3f MHz of the centre %.1f MHz", b.shift_hz / 1e6, b.centre_hz / 1e6);
+    bool two, asked;
+    {
+      std::lock_guard<std::mutex> l(_m);
+      asked = _ants_req == 2;
+      two = asked && _paths >= 2;
+    }
+    if (asked && !two) KP_LOGW("radio: one antenna (the adapter has one path)");
+    if (two) {  // antenna B: its own resampler, behind a delay; the offset of both taken out (resample.h)
+      _rs_b = std::make_unique<hdz::Resampler>(b.shift_hz);
+      _rs->remove_dc(), _rs_b->remove_dc();
+      _prep = {};
+    }
+    _ants = two ? 2 : 1;
+    _lv_power = _lv_power_b = 0;
+    _lv_banks = 0;
+    KP_LOGI("radio: watching, carrier at %+.3f MHz of the centre %.1f MHz, %s", b.shift_hz / 1e6, b.centre_hz / 1e6,
+            two ? "two antennas" : "one antenna");
   } else if (b.gen != _rs_gen) {
     // same settings: keep the front end; it re-locks onto the restarted stream within a frame
     std::string why;
@@ -426,30 +480,73 @@ void Radio::handle_watch(Bank &b) {
     _faults.add(now_ms());
   }
   _rs_gen = b.gen;
-  unpack(b.data, _iq);
+  const bool two = bool(_rs_b);
+  if (two) unpack2(b.data, _iq, _iq_b);
+  else unpack(b.data, _iq);
   record_bank(b);
   gain_bank();
-  std::vector<std::complex<float>> y;
+  std::vector<std::complex<float>> y, y_b;
   {
     std::lock_guard<std::mutex> l(_fqm);
-    if (!_fpool.empty()) {
-      y = std::move(_fpool.back());
-      _fpool.pop_back();
-    }
+    for (auto *v : {&y, &y_b})
+      if (!_fpool.empty() && (two || v == &y)) {
+        *v = std::move(_fpool.back());
+        _fpool.pop_back();
+      }
   }
-  const size_t pairs = _iq.size() / 2;
-  y.resize(pairs * hdz::Resampler::UP / hdz::Resampler::DOWN + 2);
+  const size_t pairs = _iq.size() / 2, room = pairs * hdz::Resampler::UP / hdz::Resampler::DOWN + 2;
+  if (two) {  // the helper takes antenna B (resample_b_loop) while this thread does A
+    y_b.resize(room);
+    {
+      std::lock_guard<std::mutex> l(_bm);
+      _b_job = &y_b;
+    }
+    _bcv.notify_all();
+  }
+  y.resize(room);
   y.resize(_rs->process(_iq.data(), pairs, y.data()));
+  if (two) {
+    std::unique_lock<std::mutex> l(_bm);
+    _bcv.wait(l, [&] { return !_b_job; });
+  }
   {
     std::lock_guard<std::mutex> l(_fqm);
     if (_fq.size() >= kFrontEndQueue) {  // the front end is behind: drop the oldest block (it re-locks), never wait
-      _fpool.push_back(std::move(_fq.front().y));
+      recycle(_fq.front());
       _fq.pop_front();
       _fdropped++;
     }
-    _fq.push_back(FBlock{std::move(y), _watch_id, _rs_shift});
+    _fq.push_back(FBlock{std::move(y), std::move(y_b), _watch_id, _rs_shift});
   }
   _fqcv.notify_one();
+}
+
+void Radio::recycle(FBlock &f) {
+  if (_fpool.size() >= 2 * kFrontEndQueue) return;
+  _fpool.push_back(std::move(f.y));
+  if (f.y_b.capacity()) _fpool.push_back(std::move(f.y_b));
+}
+
+// Antenna B's half of handle_watch: the bank in _iq_b through the delay and B's resampler. Both resamplers have had
+// the same number of samples since they were built, so the two blocks come out the same length.
+void Radio::resample_b_loop() {
+  boost_thread("dsp b");
+  std::unique_lock<std::mutex> l(_bm);
+  for (;;) {
+    _bcv.wait(l, [&] { return _b_job || _b_quit; });
+    if (!_b_job) return;
+    std::vector<std::complex<float>> &y = *_b_job;
+    l.unlock();
+    const auto t0 = std::chrono::steady_clock::now();
+    const size_t pairs = _iq_b.size() / 2;
+    _prep.process(_iq_b.data(), pairs);
+    y.resize(_rs_b->process(_iq_b.data(), pairs, y.data()));
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    l.lock();
+    _b_busy_s += s;
+    _b_job = nullptr;
+    _bcv.notify_all();
+  }
 }
 
 void Radio::gain_bank() {
@@ -458,14 +555,21 @@ void Radio::gain_bank() {
     const double a = _iq[i] / 16.0, q = _iq[i + 1] / 16.0;
     _lv_power += a * a + q * q;
   }
+  if (_rs_b)
+    for (size_t i = 0; i + 1 < _iq_b.size(); i += 32) {
+      const double a = _iq_b[i] / 16.0, q = _iq_b[i + 1] / 16.0;
+      _lv_power_b += a * a + q * q;
+    }
   if (++_lv_banks < kGainBanks) return;
-  const double rms = std::sqrt(_lv_power / (kGainBanks * (_iq.size() / 32)));
-  _lv_power = 0;
+  // two antennas share the gain: it follows the stronger one, or that one would be pushed into overload
+  const double n = kGainBanks * (_iq.size() / 32), rms_a = std::sqrt(_lv_power / n), rms_b = std::sqrt(_lv_power_b / n);
+  const double rms = std::max(rms_a, rms_b);
+  _lv_power = _lv_power_b = 0;
   _lv_banks = 0;
   bool follow;
   {
     std::lock_guard<std::mutex> l(_m);
-    _level_rms = rms;
+    _level_rms = rms, _level_a = rms_a, _level_b = rms_b;
     follow = _gain_db >= kGainAuto && _gain_max > 0;
   }
   if (!follow) return;
@@ -526,7 +630,7 @@ void Radio::frontend_loop() {
       t_prev = ta;
       cpu_prev = cpu;
       if (!fe || blk.watch != watch) {
-        fe = std::make_shared<hdz::FrontEnd>(blk.shift);
+        fe = std::make_shared<hdz::FrontEnd>(blk.shift, 8, blk.y_b.empty() ? 1 : 2);
         watch = blk.watch;
       }
       std::vector<hdz::EqIn> syms;
@@ -538,7 +642,7 @@ void Radio::frontend_loop() {
         }
       }
       syms.clear();
-      fe->push_sync(blk.y.data(), blk.y.size(), syms);
+      fe->push_sync(blk.y.data(), blk.y.size(), syms, blk.y_b.empty() ? nullptr : blk.y_b.data());
       busy += std::chrono::duration<double>(std::chrono::steady_clock::now() - ta).count();
       {
         std::lock_guard<std::mutex> l(_eqm);
@@ -556,7 +660,7 @@ void Radio::frontend_loop() {
       }
       _eqcv.notify_one();
       std::lock_guard<std::mutex> l(_fqm);
-      if (_fpool.size() < kFrontEndQueue) _fpool.push_back(std::move(blk.y));
+      recycle(blk);
     }
     const int64_t t = now_ms();
     if (t - t_pin >= 100) {  // Android resets the affinity as often as every second (vivo X200 Pro): check often
@@ -721,7 +825,8 @@ void Radio::decode_loop() {
   helper.join();
 }
 
-// Debug recording: the watched IQ as .cs16 (int16 I, Q = LA value x 16), whole banks.
+// Debug recording: the watched IQ as .cs16 (int16 I, Q = LA value x 16), whole banks. With two antennas B goes to
+// PREFIX-b.cs16 as it comes off the adapter (hdz_replay REC.cs16 --b REC-b.cs16 lines it up itself).
 void Radio::record_bank(const Bank &b) {
   if (!_rec) {
     double secs;
@@ -739,6 +844,13 @@ void Radio::record_bank(const Bank &b) {
       return;
     }
     std::setvbuf(_rec, nullptr, _IOFBF, 1 << 20);
+    if (_rs_b && !(_rec_b = std::fopen((prefix + "-b.cs16").c_str(), "wb"))) {
+      KP_LOGE("record: cannot open %s-b.cs16", prefix.c_str());
+      std::fclose(_rec);
+      _rec = nullptr;
+      return;
+    }
+    if (_rec_b) std::setvbuf(_rec_b, nullptr, _IOFBF, 1 << 20);
     _rec_prefix = prefix;
     _rec_left = static_cast<uint64_t>(secs * b.fs);
     _rec_samples = 0;
@@ -749,14 +861,18 @@ void Radio::record_bank(const Bank &b) {
   }
   const size_t ns = std::min<uint64_t>(_iq.size() / 2, _rec_left);
   std::fwrite(_iq.data(), 4, ns, _rec);
+  if (_rec_b) std::fwrite(_iq_b.data(), 4, ns, _rec_b);
   _rec_left -= ns;
   _rec_samples += ns;
   if (_rec_left == 0) {
     std::fclose(_rec);
     _rec = nullptr;
+    const int ants = _rec_b ? 2 : 1;
+    if (_rec_b) std::fclose(_rec_b), _rec_b = nullptr;
     if (FILE *j = std::fopen((_rec_prefix + ".json").c_str(), "w")) {
       std::fprintf(j, "{\"format\":\"cs16\",\"sample_rate\":%.0f,\"centre_hz\":%.0f,\"shift_hz\":%.0f,\"samples\":%llu,"
-                   "\"source\":\"kepyur-hd watch\"}\n", _rec_fs, _rec_centre, _rec_shift, (unsigned long long)_rec_samples);
+                   "\"antennas\":%d,\"source\":\"kepyur-hd watch\"}\n", _rec_fs, _rec_centre, _rec_shift,
+                   (unsigned long long)_rec_samples, ants);
       std::fclose(j);
     }
     KP_LOGI("record: done, %llu samples -> %s.cs16", (unsigned long long)_rec_samples, _rec_prefix.c_str());
@@ -845,6 +961,7 @@ std::string Radio::status_json() {
     << ",\"dropped\":" << _dropped.load() << ",\"fe_dropped\":" << _fdropped.load() << ",\"eq_dropped\":" << _edropped.load() << ",\"repins\":" << _repins.load()
     << ",\"decode_dropped\":" << _ddropped.load()
     << ",\"restarts\":" << rs.restarts << ",\"reopens\":" << _reopens.load() << ",\"usb_unstable\":" << (_faults.unstable(t) ? "true" : "false")
+    << ",\"antennas\":" << _ants.load() << ",\"resample_b\":" << _load_b << ",\"level_a\":" << _level_a << ",\"level_b\":" << _level_b
     << ",\"dsp_load\":" << _load << ",\"fe_load\":" << _fload << ",\"eq_load\":" << _eload << ",\"decode_load\":" << _dload
     << ",\"gain_db\":" << _gain_now << ",\"gain_auto\":" << (_gain_db >= kGainAuto ? "true" : "false")
     << ",\"level\":" << _level_rms;
