@@ -18,7 +18,7 @@ object Native {
     @JvmStatic external fun watch(hz: Double)
     /** Debug: gain from the next tune on: 999 = follows the signal (the default); 0..49 = fixed, dB; < 0 = the chip's AGC. */
     @JvmStatic external fun setGain(db: Double)
-    /** Debug: 1 = antenna A (the default), 2 = both of the adapter's antennas combined. From the next watch on. */
+    /** Debug: 1 = antenna A alone, 2 = both of the adapter's antennas combined (the app's default). From the next watch on. */
     @JvmStatic external fun setAntennas(n: Int)
     /** Debug: the front-end thread kept on the fastest core: 1 always, 0 never, -1 when one core is the fastest (the default). */
     @JvmStatic external fun setPin(mode: Int)

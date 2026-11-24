@@ -108,8 +108,8 @@ class MainActivity : Activity() {
         debugExtras(intent)
     }
 
-    /** adb shell am start -n com.kepyurhd.app/.MainActivity --ef gain 12 --ef record 2 --ei antennas 2
-     *  (gain 999: follow the signal again; antennas 1: antenna A alone, the default) */
+    /** adb shell am start -n com.kepyurhd.app/.MainActivity --ef gain 12 --ef record 2 --ei antennas 1
+     *  (gain 999: follow the signal again; antennas 1: antenna A alone, 2: both, the default) */
     private fun debugExtras(i: Intent) {
         if (i.hasExtra("pin")) {  // --ei pin 1 | 0 | -1: Native.setPin
             Native.setPin(i.getIntExtra("pin", -1))

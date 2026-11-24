@@ -138,7 +138,10 @@ JNIEXPORT void JNICALL Java_com_kepyurhd_app_Native_init(JNIEnv *env, jclass, js
   env->ReleaseStringUTFChars(log_path, p);
   set_log_sink(file_sink);
   if (!g_render) g_render = std::make_unique<Renderer>();
-  if (!g_radio) g_radio = std::make_unique<Radio>([](const uint8_t *rgbx) { g_render->post(rgbx); });
+  if (!g_radio) {
+    g_radio = std::make_unique<Radio>([](const uint8_t *rgbx) { g_render->post(rgbx); });
+    g_radio->set_antennas(2);  // the app's default since 2026-11-24 (an adapter with one path runs one); --ei antennas 1
+  }
   char day[16];  // the file's lines carry the time only: the date once per start, to find a flight afterwards
   const time_t now = time(nullptr);
   tm t;

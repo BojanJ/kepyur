@@ -287,7 +287,8 @@ the others at −10. Each queue drops its oldest entry when full
 (`fe_dropped`, `eq_dropped`, `decode_dropped`), never waits; after a dropped batch of symbols the equalizer gives
 up the frame in progress and waits for the next frame start.
 
-`--antennas 2` (`Radio::set_antennas`, from the next watch on; default 1): both of the adapter's antennas, combined
+`--antennas 2` (`Radio::set_antennas`, from the next watch on; default 1, in the Android app 2 since 2026-11-24,
+`--ei antennas 1` there for one): both of the adapter's antennas, combined
 per carrier (Two antennas, below). The DSP thread unpacks both antennas from each bank, resamples A and passes the
 block with B's bank to a sixth thread (B's delay and resampler), which queues it for the front end. That queue
 (16 blocks) is the one the DSP thread waits on when it is full instead of dropping: both resamplers must see the
