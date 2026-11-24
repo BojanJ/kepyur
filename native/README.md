@@ -278,10 +278,12 @@ The app's radio on the desktop (the adapter on this PC): scan R1–R8 (tune each
 front end: listed if it locks), then watch. Status JSON on stderr once a second. Always 40 MS/s; the gain follows the
 signal during a watch unless `--gain DB` fixes it (below).
 Watching runs on five threads: the DSP thread unpacks banks (int16 = LA × 16, as `.cs16`) and resamples, the
-front-end thread (pinned to the core with the highest max frequency) finds and corrects each symbol
+front-end thread (kept on the fastest core when one core is faster than all the others, as the phone's X925; left
+to the scheduler when several are alike, as on a Quest; `Radio::set_pin`, in the app `--ei pin 1|0|-1`) finds and corrects each symbol
 (`FrontEnd::push_sync`), the equalizer thread makes each frame's picture stream from the symbols
 (`FrontEnd::equalize`), the decode thread and a helper turn it into RGBX (each takes the next picture row not yet
-taken, `decode_rows`; `decode_load` is the decode thread's time per frame). Each queue drops its oldest entry when full
+taken, `decode_rows`; `decode_load` is the decode thread's time per frame). The USB stream thread runs at nice −19,
+the others at −10. Each queue drops its oldest entry when full
 (`fe_dropped`, `eq_dropped`, `decode_dropped`), never waits; after a dropped batch of symbols the equalizer gives
 up the frame in progress and waits for the next frame start.
 
@@ -622,11 +624,100 @@ was worse (resample 91 %, 21 370 USB banks dropped in 2 minutes; unpinned they a
 two antennas at `debug.oculus.cpuLevel 5` (2.05 GHz, loads × 0.8 if they scale): the app, restarted for it, found
 no channel (the scan read no samples, as on 2026-11-22; it wants the adapter replugged).
 
+### Less work for the Quest (2026-11-24, later the same day)
+
+The morning's Quest log, read again: when the front end's queue backed up, the thread had had 0.1–0.3 ms of cpu in
+gaps of 2–20 ms (the `stall:` lines). It was waiting for its core, not only working: with two antennas the six
+threads and the headset's own work fill the six cores. So the work of every thread counts, not only the front
+end's. Three cuts, all antennas counts:
+
+- **Equalizer: the channel's gains once per pilot cycle** (every 4th symbol) instead of every symbol. Working them
+  out (`channel_gain`: square roots and interpolation over 112 comb carriers, twice with two antennas) was 58 % of
+  the equalizer on this PC. The window's sums change by one pilot in 8 per comb carrier over those 4 symbols.
+- **Resampler: 24 taps per phase** for 32 (cutoff 12.9 MHz, Kaiser beta 4.0): 46 dB instead of 55 from 15.25 MHz,
+  −1.3 dB instead of −0.5 dB at the outermost carrier. It is the largest single cost (two threads with two
+  antennas). What it gives up matters only with another transmitter 15–20 MHz away.
+- **Front end: each symbol's band written once**, straight into the `EqIn` the equalizer gets. It was written to a
+  window of 16 symbols and copied out when the symbol reached the window's centre. Now an `EqIn` carries the band
+  of the newest symbol and the sums for the one 15 before it; `FrontEnd::equalize` takes whole batches, keeps
+  those it still reads bands from and hands back the ones it is done with.
+
+Frames and EVM, base (3d8b3ef) → after, `--offset 0` on the R2 takes: still take 238 → 238 of 240 (−16.3 dB both);
+moving take 206 → 209 of 300 (−16.0 dB both), antenna A alone 119 → 123; `r1-g12` 119 → 119 (−21.2 dB). The weak
+phone fade (`phone-124122`, −6.9 dB, no usable picture either way) 60 → 53: the gains' share of that is 60 → 55
+(every 2nd symbol: 58; every 8th: 46), the taps' the rest.
+
+| `r1-g12` as both antennas | base | after | |
+|---|---|---|---|
+| this PC, `--bench`: resample (both) | 0.517 s | 0.434 s | −16 % |
+| this PC: sync + FFT | 0.165 s | 0.169 s | (now with handing the sums over) |
+| this PC: equalize + demap | 0.282 s | 0.163 s | −42 % |
+| this PC, `hdz_queue` × 8: front end / equalizer | 83 % / 113 % | 78 % / 66 % | |
+| Quest cpu2 at 2.36 GHz (headset not worn, so no cap), `--bench`: resample (both) | 1.345 s | 1.163 s | −13.5 % |
+| the same: equalize + demap | 0.70 s | 0.45 s | −36 % |
+| the same, `hdz_queue`: front end / equalizer | 31 % / 35.5 % | 29.5 % / 23 % | −5 % / −35 % |
+
+One antenna on this PC: resample 0.241 → 0.200 s, equalize 0.177 → 0.118 s. Stage timers of the new front end on
+the Quest (share of its time, two antennas): FFT 47 %, the band's ramp and turn 18 %, the carrier out before the
+FFT 10.5 % + its ramp 4 %, the ring copy 8.7 %, pilot fit 4.5 %, the rest 7 %. With the headset awake and the app
+in front the same bench reads 39–41 % (cap then 2.21 GHz): a busy headset costs the thread a quarter more time for
+the same work, beyond what the clock explains.
+
+Also: the status line ends with each thread's cpu time over the wall clock (`cpu time: resample ... decode`),
+beside the loads, which are busy time by the wall clock: a load well above its cpu time is a thread waiting for a
+core. And the front-end thread is no longer pinned where several cores share the top speed (a Quest's cpu2–5): the
+pin is for a phone's one prime core. `adb shell am start -n com.kepyurhd.app/.MainActivity --ei pin 1` (0, −1)
+switches it while watching.
+
+**Live on the Quest 3S, the same day 11:23–11:46 (headset worn, cap read back 1.6512 GHz before and after every
+run, VTX on R2 on the bench, automatic gain; `logs/20261124-1123-quest3s-two-antenna-cuts/`, `run.sh` there made
+each row). Load mean / max of each thread, in brackets its mean cpu time:**
+
+| run | resample | resample b | front end | equalize | decode | fps mean (min) | queue drops usb / front end / equalizer | restarts: deadline, framing | reopens |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 antenna, 1 min | 50 / 53 [45] | – | 34 / 36 [33] | 28 / 30 [27] | 24 / 26 [19] | 59.4 (55) | 0 / 0 / 0 | 0, 0 | 0 |
+| 2 antennas, not pinned, 2 min | 66 / 69 [52] | 58 / 62 [47] | **61 / 65 [50]** | 48 / 52 [38] | 28 / 32 [20] | 59.6 (48) | 0 / 0 / 0 | 3, 4 | 1 |
+| 2 antennas, front end pinned (`--ei pin 1`), 2 min | 66 / 74 [51] | 57 / 64 [44] | **82 / 96 [49]** | 48 / 62 [35] | 26 / 33 [17] | 52.5 (0) | 0 / 2486 / 0 | 2, 1 | 2 |
+| + USB stream thread at nice −19, 2 min | 73 / 87 [51] | 62 / 73 [45] | 65 / 77 [48] | 54 / 66 [37] | 29 / 36 [19] | 57.4 (0) | 0 / 0 / 0 | 1, 1 | 2 |
+| the same with the gap counters, 2.5 min | 79 / 88 [52] | 67 / 73 [46] | 68 / 74 [50] | 57 / 62 [38] | 31 / 36 [19] | 59.2 (49) | 135 / 0 / 0 | 2, 2 | 0 |
+| + 768 transfers posted for 256, 3 min | 75 / 100 [50] | 63 / 77 [45] | 66 / 90 [48] | 56 / 79 [37] | 29 / 43 [18] | 57.1 (0) | 1165 / 495 / 0 | 0, 1 | 2 |
+| the same again, 3 min | 76 / 100 [52] | 64 / 83 [46] | 67 / 90 [50] | 57 / 80 [38] | 31 / 47 [19] | 59.5 (51) | 46 / 0 / 40 | 0, 0 | 1 |
+
+(This morning's build, two antennas, same cap: resample 75, b 67, front end 92 / 99, equalize 71, 51–57 fps, 5734
+front-end blocks dropped in 2 minutes. One antenna then: 58, front end 52, equalize 36.)
+
+- **The pin was what held the front end back.** Pinned to cpu2 its load is 82 % (96 % at most) on 49 % of cpu
+  time: a third of the time it had work and no core, and 2486 blocks were dropped. Left to the scheduler: 61 % on
+  the same 50 %, nothing dropped. So on a Quest it is not pinned (the rule above).
+- **Two antennas fit at 1.65 GHz:** every thread's mean load is under 80 %, its cpu time 50 % or less.
+- **The stream's restarts on a missed deadline were the USB thread standing still.** Counted in the status line
+  (`usb gaps 2/5/8 ms`: times that thread went so long without a bank; they come every 0.2 ms): 2–5 ms about 8
+  times a second, over 8 ms 2 to 5 times a minute (counted at nice −19 only). The chip gives up a bank the host has
+  not taken once the posted transfers are used up: 256 × 16 kB is 10 ms. With 768 posted (31 ms; one number in
+  wifi-sdr's `receiver.cpp`) there was no deadline restart in 6 minutes with 30 gaps over 8 ms, against 2–3 every
+  2 minutes before. The USB thread is also above the others now (nice −19; the others −10): restarts 7 → 2 in the
+  one pair of runs, which is not much of a sample.
+- **What still loses frames:** the adapter jams on the Quest's port (`reopens`: 1.6 s without picture each, twice
+  in a row once; known since 2026-11-20, one antenna has them too), and bursts of a few seconds in which every
+  thread's load jumps by 20 points with its cpu time unchanged, so the headset's own work had the cores (the
+  maxima in the table; that is where the usb and front-end drops of the last rows are from). The wall loads also
+  crept up over the 20 minutes (resample 66 → 76) with the cpu time flat.
+- Where the headset's six cores go with two antennas (`top-2ant.txt`, `threads-10s-raw.txt`): 9 % idle. This app
+  317 % (user 244, kernel 73): dsp 58, front end 58, USB stream 53 (41 of it in the kernel: 20 000 transfers a
+  second), dsp b 51, equalizer 43, decode 21 + 19, UI 14. The Quest's shell 60 % (`ShellFrameLoop` 50), the
+  compositor and the tracking the rest; 53 % of a core in interrupts.
+
+Tried, no gain: the resampler in blocks of 1024 or 512 inputs for 4096 (this PC: 0.240 → 0.244 s); the FFT's
+work arrays at chosen places against each other in one block (Quest: 39–41 % every layout). Left, by size: the
+carrier taken out in the resampler's mixer instead of before the FFT (about 12 % of the front end; needs the
+front end's carrier fed back to the resampler threads), a small ring while locked (the 4 MB ring per antenna is
+always cold; 5–9 %).
+
 ## How the front end works
 
 - `Resampler`: mix the carrier to 0 Hz (an oscillator table, rebuilt from the exact phase every 4096 inputs),
-  40 → 27 MS/s with a 27-phase polyphase FIR (32 taps per phase, Kaiser, cutoff 13.15 MHz: 55 dB from 15.25 MHz,
-  where what aliases onto the band starts; −0.2 dB at 11.5 MHz and −0.5 dB at the outermost carrier, which the
+  40 → 27 MS/s with a 27-phase polyphase FIR (24 taps per phase, Kaiser, cutoff 12.9 MHz: 46 dB from 15.25 MHz,
+  where what aliases onto the band starts; −0.8 dB at 11.5 MHz and −1.3 dB at the outermost carrier, which the
   equalizer takes out with the channel).
 - Acquire: `ofdm.cp_start` over 200 symbols (prefix timing, fine carrier; metric ≥ 0.5), then the whole-carrier
   offset from 64 symbols' power against the band and the empty centre (±6 carriers; refused unless the centre
@@ -636,8 +727,8 @@ no channel (the scan read no samples, as on 2026-11-22; it wants the adapter rep
   clock offset), the phase steps a carrier loop (less the 2π × advance / 1024 the transmitter's centre being
   one carrier up gives every symbol). Lock is lost after 8 symbols in a row with incoherent pilots.
 - Equalize the symbol at the centre of the channel window (`--avg` cycles): channel per comb carrier from the
-  scattered pilots squared, interpolated; 180° from the continual pilots' signs per half; scale from a running
-  mean of the data power; 16QAM decisions at ±0.67.
+  scattered pilots squared, interpolated (worked out once per pilot cycle of 4 symbols); 180° from the continual
+  pilots' signs per half; scale from a running mean of the data power; 16QAM decisions at ±0.67.
 - Frames: a run of 13 QPSK-like symbols starts a frame 3 symbols earlier; picture symbols (after the 17-symbol
   preamble, not QPSK-like) give their cells from the highest carrier down, XORed with the pattern; a frame is
   delivered at its 426th symbol, only if its preamble was seen while locked.

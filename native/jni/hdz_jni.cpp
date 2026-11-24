@@ -194,6 +194,10 @@ JNIEXPORT void JNICALL Java_com_kepyurhd_app_Native_setAntennas(JNIEnv *, jclass
   if (g_radio) g_radio->set_antennas(n);
 }
 
+JNIEXPORT void JNICALL Java_com_kepyurhd_app_Native_setPin(JNIEnv *, jclass, jint mode) {
+  if (g_radio) g_radio->set_pin(mode);
+}
+
 JNIEXPORT void JNICALL Java_com_kepyurhd_app_Native_record(JNIEnv *env, jclass, jdouble seconds, jstring prefix) {
   const char *p = env->GetStringUTFChars(prefix, nullptr);
   if (g_radio) g_radio->record(seconds, p);

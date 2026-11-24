@@ -23,6 +23,7 @@ constexpr int LONG_EVERY = 7;             // frames are FRAME symbols apart and 
 constexpr int CYCLE = LONG_EVERY * FRAME + 1;      // symbols in 7 frames
 constexpr unsigned ANY_CYCLE = (1u << LONG_EVERY) - 1;  // FrontEnd::cycle_ with nothing known
 constexpr int FLY_MAX = 30;               // frames (0.5 s) started on schedule without their header being seen
+constexpr int GAIN_EVERY = 4;             // symbols equalized by one working-out of the channel's gains (a pilot cycle)
 constexpr float BAD_SYM = 0.016f;         // constellation error (-18 dB) of a symbol that is noise: -16 dB, a good one -23
 constexpr double KP = 0.1, KI = 0.0025, KF = 0.02;  // timing (proportional, integral) and carrier loop gains
 
@@ -177,6 +178,7 @@ FrontEnd::FrontEnd(double offset_hz, int avg_cycles, int antennas)
     : offset_hz_(offset_hz),
       avg_(4 * std::max(1, avg_cycles)),
       ants_(antennas == 2 ? 2 : 1),
+      look_(avg_ / 2 - 1),
       rs_(offset_hz),
       rs_b_(offset_hz),
       rs_out_(4096 * 27 / 40 + 2),
@@ -185,7 +187,7 @@ FrontEnd::FrontEnd(double offset_hz, int avg_cycles, int antennas)
       // always were: the 4 kB buffers' places against each other show in the speed of the loops over them)
       ring_{std::vector<cf>(RING), std::vector<cf>(ants_ == 2 ? RING : 0)},
       pref_{std::vector<cf>(24), std::vector<cf>(ants_ == 2 ? 24 : 0)},
-      win_{std::vector<cf>(size_t(avg_ / 2) * N), std::vector<cf>(ants_ == 2 ? size_t(avg_ / 2) * N : 0)},
+      own_(look_ + 1),
       sq_{std::vector<cf>(size_t(avg_) * 28), std::vector<cf>(ants_ == 2 ? size_t(avg_) * 28 : 0)},
       win_ph_(avg_),
       h2_sum_{std::vector<std::complex<double>>(112), std::vector<std::complex<double>>(ants_ == 2 ? 112 : 0)},
@@ -199,6 +201,7 @@ FrontEnd::FrontEnd(double offset_hz, int avg_cycles, int antennas)
       cr_(N),
       ci_(N),
       pow_bins_(N),
+      seen_(look_ + 1, Seen{nullptr, 0}),
       cells_(STREAM) {
   if (ants_ == 2) rs_.remove_dc(), rs_b_.remove_dc();  // (push only: push_resampled's caller has its own resamplers)
 }
@@ -345,7 +348,8 @@ void FrontEnd::eq_apply(EqIn::Kind k) {
   if (k == EqIn::Unlock && in_frame_) dropped_++;
   in_frame_ = false, special_run_ = 0;
   have_start_ = false, cycle_ = ANY_CYCLE, fly_ = 0;
-  if (k == EqIn::Lock) sym_out_ = 0;
+  for (Seen &s : seen_) s.in = nullptr;
+  gain_ok_ = false;
   dl_.reset();
 }
 
@@ -384,9 +388,6 @@ void FrontEnd::track(const FrameFn &on_frame) {
     const double w = sym_t_ + CP - BACK;
     if (double(ny_) < w + N + 1) return;
     const double t0 = now();
-    const int half = avg_ / 2;  // (the row of the symbol half a window back: it went to the equalizer a symbol ago)
-    cf *const e = &win_[0][size_t(sym_in_ % half) * N];
-    cf *const ex[2] = {e, ants_ == 2 ? &win_[1][size_t(sym_in_ % half) * N] : nullptr};  // per antenna
     cf *const sq[2] = {&sq_[0][size_t(sym_in_ % avg_) * 28], ants_ == 2 ? &sq_[1][size_t(sym_in_ % avg_) * 28] : nullptr};
     if (sym_in_ >= uint64_t(avg_)) {  // the symbol leaving the window takes its pilots with it
       const int ph = win_ph_[sym_in_ % avg_];
@@ -463,7 +464,12 @@ void FrontEnd::track(const FrameFn &on_frame) {
       unlock();
       return;
     }
-    // the band (the rest of e stays 0), with the ramp and exp(-i (c + g K)) in one turn: exp(i (A + B j))
+    // the band, with the ramp and exp(-i (c + g K)) in one turn: exp(i (A + B j)). Straight into the equalizer's
+    // EqIn; e, ex[antenna]: the same by bin
+    EqIn &in = eq_out_ ? eq_out_->emplace_back() : own_[sym_in_ % own_.size()];
+    in.kind = EqIn::Symbol, in.sym = sym_in_, in.ants = uint8_t(ants_);
+    cf *const e = in.band - B0;
+    cf *const ex[2] = {e, ants_ == 2 ? in.band_b - B0 : nullptr};
     {
       const int b0 = bin(-444), nb = bin(444) + 1 - b0, lo = N / 2 - b0;  // lo bins below the FFT's middle
       const double B = wph - g, A = -wph * (N / 2) - c - g * carrier(0);
@@ -525,10 +531,19 @@ void FrontEnd::track(const FrameFn &on_frame) {
       for (int n = ph; n < 112; n += 4) h2_sum_[x][n] += std::complex<double>(sq[x][n / 4] = ex[x][LAY.comb[n]] * ex[x][LAY.comb[n]]);
     for (int n = ph; n < 112; n += 4) h2_cnt_[n]++;
     sym_in_++;
-    prof_.sync_fft += now() - t0;
-    // the window holds symbols sym_in_ - avg_ .. sym_in_ - 1: equalize the one at its centre
+    // the window holds symbols sym_in_ - avg_ .. sym_in_ - 1: the equalizer takes the one at its centre, with these
     uint64_t out = 0;  // symbols given to the equalizer since lock
-    if (sym_in_ >= uint64_t(avg_ / 2)) equalize_out(on_frame), out = sym_in_ - avg_ / 2 + 1;
+    if (sym_in_ > uint64_t(look_)) {
+      out = sym_in_ - look_;
+      in.ph = win_ph_[(out - 1) % avg_];
+      for (int n = 0; n < 112; n++) in.h2r[n] = float(h2_sum_[0][n].real()), in.h2i[n] = float(h2_sum_[0][n].imag()), in.cnt[n] = float(h2_cnt_[n]);
+      if (ants_ == 2) {
+        for (int n = 0; n < 112; n++) in.h2r_b[n] = float(h2_sum_[1][n].real()), in.h2i_b[n] = float(h2_sum_[1][n].imag());
+        in.noise[0] = noise_[0], in.noise[1] = noise_[1];
+      }
+    }
+    prof_.sync_fft += now() - t0;
+    if (!eq_out_) equalize_in(in, on_frame);
     // locked but no picture for 0.5 s: a lock taken across gaps in the samples can settle with the window off the
     // symbols while the continual pilots (the same every symbol) still look coherent; start over
     // (by the frame count, which the equalizer may bump from another thread, a queue's length late)
@@ -540,47 +555,36 @@ void FrontEnd::track(const FrameFn &on_frame) {
   }
 }
 
-// The symbol at the window's centre, to the equalizer: here, or under push_sync a copy for its thread.
-void FrontEnd::equalize_out(const FrameFn &on_frame) {
-  const uint64_t s = sym_in_ - avg_ / 2;
-  const cf *band = &win_[0][size_t(s % (avg_ / 2)) * N + B0];
-  const cf *band_b = ants_ == 2 ? &win_[1][size_t(s % (avg_ / 2)) * N + B0] : nullptr;
-  const int ph = win_ph_[s % avg_];
-  float h2[5][EqIn::NC];
-  EqIn *in = eq_out_ ? &eq_out_->emplace_back() : nullptr;
-  float *h2r = in ? in->h2r : h2[0], *h2i = in ? in->h2i : h2[1], *cnt = in ? in->cnt : h2[2];
-  float *h2r_b = in ? in->h2r_b : h2[3], *h2i_b = in ? in->h2i_b : h2[4];
-  for (int n = 0; n < 112; n++) h2r[n] = float(h2_sum_[0][n].real()), h2i[n] = float(h2_sum_[0][n].imag()), cnt[n] = float(h2_cnt_[n]);
-  if (ants_ == 2)
-    for (int n = 0; n < 112; n++) h2r_b[n] = float(h2_sum_[1][n].real()), h2i_b[n] = float(h2_sum_[1][n].imag());
-  if (in) {
-    in->kind = EqIn::Symbol, in->ph = uint8_t(ph), in->ants = uint8_t(ants_);
-    std::memcpy(static_cast<void *>(in->band), band, sizeof in->band);
-    if (ants_ == 2) {
-      in->noise[0] = noise_[0], in->noise[1] = noise_[1];
-      std::memcpy(static_cast<void *>(in->band_b), band_b, sizeof in->band_b);
-    }
-    return;
-  }
-  const SecondIn sec{band_b, h2r_b, h2i_b, noise_};
-  const double t0 = now();
-  const bool done = equalize_symbol(band, ph, h2r, h2i, cnt, ants_ == 2 ? &sec : nullptr);
-  prof_.equalize += now() - t0;
-  if (done) on_frame(cells_.data(), n_cells_);
+void FrontEnd::equalize(std::vector<EqIn> &&batch, const FrameFn &on_frame, std::vector<std::vector<EqIn>> &done) {
+  held_.push_back(std::move(batch));
+  for (const EqIn &in : held_.back()) equalize_in(in, on_frame);
+  // the next symbol's partner is among the last look_ entries: the batches before those are done with
+  size_t n = 0, keep = held_.size();
+  while (keep > 0 && n < size_t(look_)) n += held_[--keep].size();
+  for (; keep > 0; keep--) done.push_back(std::move(held_.front())), held_.pop_front();
 }
 
-void FrontEnd::equalize(const EqIn &in, const FrameFn &on_frame) {
+// One EqIn: its band is noted for later, and the symbol look_ before it equalized with the sums it brings.
+void FrontEnd::equalize_in(const EqIn &in, const FrameFn &on_frame) {
   if (in.kind != EqIn::Symbol) return eq_apply(in.kind);
-  const SecondIn sec{in.band_b, in.h2r_b, in.h2i_b, in.noise};
+  seen_[in.sym % seen_.size()] = {&in, in.sym};
+  if (in.sym < uint64_t(look_)) return;
+  const uint64_t s = in.sym - look_;
+  const Seen &then = seen_[s % seen_.size()];
+  if (!then.in || then.sym != s) return;  // its band was lost on the way (equalize_gap)
+  const SecondIn sec{then.in->band_b, in.h2r_b, in.h2i_b, in.noise};
   const double t0 = now();
-  const bool done = equalize_symbol(in.band, in.ph, in.h2r, in.h2i, in.cnt, in.ants == 2 ? &sec : nullptr);
+  const bool done = equalize_symbol(s, then.in->band, in.ph, in.h2r, in.h2i, in.cnt, in.ants == 2 ? &sec : nullptr);
   prof_.equalize += now() - t0;
   if (done) on_frame(cells_.data(), n_cells_);
 }
 
-bool FrontEnd::equalize_symbol(const cf *band, int ph, const float *h2r, const float *h2i, const float *cnt, const SecondIn *sec) {
-  const uint64_t s = sym_out_++;
-  float amp[113], ur[112], ui[112], g_re[896], g_im[896];
+bool FrontEnd::equalize_symbol(uint64_t s, const cf *band, int ph, const float *h2r, const float *h2i, const float *cnt, const SecondIn *sec) {
+  // the channel's gains once per pilot cycle (GAIN_EVERY): the window's sums gain and lose one pilot in 8 per comb
+  // carrier over a cycle, and working the gains out was over half the equalizer's time
+  const bool fresh = !gain_ok_ || s % GAIN_EVERY == 0;
+  gain_ok_ = true;
+  float *const amp = gain_[0].amp, *const ur = gain_[0].ur, *const ui = gain_[0].ui, *const g_re = gain_[0].g_re, *const g_im = gain_[0].g_im;
   const int b0 = B0, nb = EqIn::NB;  // the band: 889 carriers, 8 per gap and the last alone
   const int mid = bin(0), end = b0 + nb;  // the halves: [b0, mid) and [mid, end) (the centre carries nothing)
   const int dl_n = (-12 + 444) / 8;  // the comb carrier next to the data link's cells (below)
@@ -588,7 +592,7 @@ bool FrontEnd::equalize_symbol(const cf *band, int ph, const float *h2r, const f
   const float *z = reinterpret_cast<const float *>(eq_.data());
   float pw = 0;
   if (!sec) {
-    channel_gain(h2r, h2i, cnt, amp, ur, ui, g_re, g_im, nullptr);
+    if (fresh) channel_gain(h2r, h2i, cnt, amp, ur, ui, g_re, g_im, nullptr);
     const float *x = reinterpret_cast<const float *>(band), *sf = &LAY.scale_f[b0];
     float *o = reinterpret_cast<float *>(&eq_[b0]);
     for (int j = 0; j < nb; j++) {
@@ -603,9 +607,12 @@ bool FrontEnd::equalize_symbol(const cf *band, int ph, const float *h2r, const f
     // its signal over its noise there (|h|^2 / noise: maximal-ratio combining). Either channel comes from squared
     // pilots, so its sign is its own: the second antenna's sign against the first, per band half, is the one that
     // makes the two equalized halves agree (the data is the same in both).
-    float amp2[113], ur2[112], ui2[112], g2_re[896], g2_im[896], a2[2][896];
-    channel_gain(h2r, h2i, cnt, amp, ur, ui, g_re, g_im, a2[0]);
-    channel_gain(sec->h2r, sec->h2i, cnt, amp2, ur2, ui2, g2_re, g2_im, a2[1]);
+    float *const amp2 = gain_[1].amp, *const ur2 = gain_[1].ur, *const ui2 = gain_[1].ui, *const g2_re = gain_[1].g_re, *const g2_im = gain_[1].g_im;
+    float *const a2[2] = {gain_[0].a2, gain_[1].a2};
+    if (fresh) {
+      channel_gain(h2r, h2i, cnt, amp, ur, ui, g_re, g_im, a2[0]);
+      channel_gain(sec->h2r, sec->h2i, cnt, amp2, ur2, ui2, g2_re, g2_im, a2[1]);
+    }
     // an antenna without noise (a dead input: all zeros) has no signal either and its weight is 0 x a large number
     const float n0 = sec->noise[0], n1 = sec->noise[1], big = 1e9f / (std::max(n0, n1) + 1e-30f);
     const float w0 = n0 > 0 ? std::min(1 / n0, big) : big, w1 = n1 > 0 ? std::min(1 / n1, big) : big;

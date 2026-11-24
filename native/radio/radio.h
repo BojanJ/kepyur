@@ -62,6 +62,9 @@ public:
   // 1 (the default): antenna A. 2: both of the adapter's antennas, combined carrier by carrier (an adapter with
   // one path runs 1 and says so in the log). From the next watch on.
   void set_antennas(int n);
+  // Debug: the front-end thread on the fastest core: 1 always, 0 never, -1 (the default) when one core is faster
+  // than all the others. Takes effect within 0.1 s.
+  void set_pin(int mode) { _pin = mode; }
   // Debug: save the next `seconds` of watched IQ as PREFIX.cs16 + PREFIX.json (hdz_replay reads them).
   void record(double seconds, const std::string &prefix);
 
@@ -128,6 +131,7 @@ private:
   std::vector<std::vector<uint8_t>> _pool;
   size_t _qcap = 512;  // 100 ms at 40 MS/s
   std::atomic<uint64_t> _banks{0}, _dropped{0};
+  std::atomic<uint64_t> _usb_gaps[3] = {};  // times the USB thread went 2-5, 5-8, over 8 ms without a bank
 
   std::thread _dsp;
   std::atomic<bool> _stop{false};
@@ -147,6 +151,7 @@ private:
   std::vector<std::vector<std::complex<float>>> _fpool;
   void recycle(FBlock &f);  // its buffers back to _fpool (under _fqm)
   void queue_block(FBlock &blk);  // to the front end (drops the oldest when its queue is full)
+  std::atomic<int> _pin{-1};  // set_pin
   std::atomic<uint64_t> _fdropped{0}, _repins{0};  // _repins: times Android moved the front end off its core
   double _fload = 0;  // under _m
 
@@ -196,6 +201,7 @@ private:
   std::vector<std::vector<int16_t>> _bpool;
   bool _b_quit = false;                // under _bm
   double _b_busy_s = 0, _load_b = 0;   // under _bm; under _m
+  double _b_cpu_s = 0;                 // under _bm: the cpu time that thread has had
   GainControl _agc;
   double _gain_max = 0;      // the receiver's range (0: none, the gain stays where it is)
   double _lv_power = 0, _lv_power_b = 0;  // sum of I^2 + Q^2 over the stretch so far, each antenna
@@ -210,6 +216,9 @@ private:
   double _resume_hz = 0;        // under _m
   // load and status
   double _busy_s = 0, _load = 0;
+  // under _m: each thread's cpu time over the wall clock, beside its load (busy by the wall clock). Load well over
+  // this: the thread waited for a core while it had work.
+  double _cpu = 0, _cpu_b = 0, _fcpu = 0, _ecpu = 0, _dcpu = 0;
   int64_t _load_t0_ms = 0;
   uint64_t _status_ticks = 0;
   hdz::Status _vstat{};  // under _m

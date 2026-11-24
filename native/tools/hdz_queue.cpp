@@ -26,6 +26,7 @@ int main(int argc, char **argv) {
   };
   std::deque<Block> q;
   std::vector<hdz::EqIn> out;
+  std::vector<std::vector<hdz::EqIn>> spare;
   const hdz::FrontEnd::FrameFn none = [](const uint8_t *, size_t) {};
   double now = 0, busy = 0, slow_ms = 0, worst = 0, eq_busy = 0;
   size_t next = 0, drops = 0, depth = 0, done = 0, slow = 0;
@@ -53,12 +54,13 @@ int main(int argc, char **argv) {
     const Block k = std::move(q.front());
     q.pop_front();
     depth = std::max(depth, q.size());
+    if (!spare.empty()) out = std::move(spare.back()), spare.pop_back();  // (as the radio: a batch the equalizer is done with)
     out.clear();
     const auto a = std::chrono::steady_clock::now();
     fe.push_sync(k.y.data(), k.y.size(), out, fb ? k.y_b.data() : nullptr);
     const auto e = std::chrono::steady_clock::now();
     const double t = std::chrono::duration<double>(e - a).count() * scale;
-    for (const auto &in : out) fe.equalize(in, none);
+    fe.equalize(std::move(out), none, spare);
     eq_busy += std::chrono::duration<double>(std::chrono::steady_clock::now() - e).count() * scale;
     now += t, busy += t, done++;
     worst = std::max(worst, t);

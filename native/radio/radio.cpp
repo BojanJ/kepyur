@@ -39,10 +39,14 @@ constexpr int kGainBanks = 488;       // the gain controller's stretch: 100 ms
 
 // Raise this thread's priority (the USB stream thread must never miss a chip deadline; the DSP thread
 // must keep up). Best effort: logs what the OS allowed.
-void boost_thread(const char *what) {
+// The USB stream thread goes above the others (kUsbNice): the chip gives up on a bank the host has not taken within
+// ~10 ms (256 transfers posted), while every queue after it holds 50 ms. With two antennas on a Quest the threads
+// here wait a fifth of their time for a core, and at equal priority the stream restarted 3-4 times a minute.
+constexpr int kUsbNice = -19;
+void boost_thread(const char *what, int nice = -10) {
   const int tid = static_cast<int>(gettid());
-  const int rc = setpriority(PRIO_PROCESS, tid, -10);
-  KP_LOGI("radio: %s thread %d nice -10: %s", what, tid, rc == 0 ? "ok" : "refused");
+  const int rc = setpriority(PRIO_PROCESS, tid, nice);
+  KP_LOGI("radio: %s thread %d nice %d: %s", what, tid, nice, rc == 0 ? "ok" : "refused");
 }
 
 // One bank of LA words -> int16 I, Q as wsdr_probe writes .cs16 (the LA value x 16): what the decoder was checked on.
@@ -222,8 +226,18 @@ void Radio::on_bank(const uint8_t *b, size_t n, uint64_t seq, uint32_t gen, doub
   thread_local bool boosted = false;
   if (!boosted) {
     boosted = true;
-    boost_thread("usb stream");
+    boost_thread("usb stream", kUsbNice);
   }
+  // how long this thread went without a bank (they come every 0.2 ms): the chip's deadline is missed when it is
+  // away for longer than the posted transfers last (~10 ms). Counted from 2, 5 and 8 ms; a restart's own gap is not.
+  thread_local std::chrono::steady_clock::time_point last;
+  thread_local uint32_t last_gen = ~0u;
+  const auto t_now = std::chrono::steady_clock::now();
+  if (gen == last_gen) {
+    const double ms = std::chrono::duration<double, std::milli>(t_now - last).count();
+    if (ms >= 2) _usb_gaps[ms >= 8 ? 2 : ms >= 5 ? 1 : 0]++;
+  }
+  last = t_now, last_gen = gen;
   std::vector<uint8_t> v;
   {
     std::lock_guard<std::mutex> l(_qm);
@@ -307,6 +321,7 @@ void Radio::dsp_loop() {
   boost_thread("dsp");
   Bank b;
   _load_t0_ms = now_ms();
+  double cpu_t0 = thread_cpu_s(), cpu_b_t0 = 0;
   uint64_t faults = 0, fault_banks = ~0ull, reopen_banks = ~0ull;
   int reopens_in_a_row = 0;
   // every stream fault's reason, as it happens (after a run of failed restarts only the last one is left).
@@ -419,28 +434,34 @@ void Radio::dsp_loop() {
     const int64_t t = now_ms();
     if (t - _load_t0_ms >= 1000) {
       note_faults(_rx->status());
-      double busy_b;
+      double busy_b, cpu_b;
       {
         std::lock_guard<std::mutex> l(_bm);
-        busy_b = _b_busy_s;
+        busy_b = _b_busy_s, cpu_b = _b_cpu_s;
         _b_busy_s = 0;
       }
+      const double cpu = thread_cpu_s();
       std::lock_guard<std::mutex> l(_m);
       _load = _busy_s / ((t - _load_t0_ms) / 1000.0);
       _load_b = busy_b / ((t - _load_t0_ms) / 1000.0);
+      _cpu = (cpu - cpu_t0) / ((t - _load_t0_ms) / 1000.0), _cpu_b = (cpu_b - cpu_b_t0) / ((t - _load_t0_ms) / 1000.0);
+      cpu_t0 = cpu, cpu_b_t0 = cpu_b;
       _busy_s = 0;
       _load_t0_ms = t;
       if (++_status_ticks % 5 == 0 && _mode == Mode::Watch)
         KP_LOGI("status: watch %.1f MHz, antennas %d, cpu resample %.0f%% resample b %.0f%% front end %.0f%% equalize %.0f%% decode %.0f%%, dropped "
                 "usb %llu front end %llu equalize %llu decode %llu, restarts %llu, reopens %llu, re-pins %llu, %s carrier %.0f Hz "
-                "clock %.1f ppm evm %.1f dB, frames %llu dropped %llu, fps %.0f, gain %.0f dB level %.0f (a %.0f b %.0f)",
+                "clock %.1f ppm evm %.1f dB, frames %llu dropped %llu, fps %.0f, gain %.0f dB level %.0f (a %.0f b %.0f), cpu time: "
+                "resample %.0f%% b %.0f%% front end %.0f%% equalize %.0f%% decode %.0f%%, usb gaps 2/5/8 ms: %llu/%llu/%llu",
                 _watch_hz / 1e6, _ants.load(), _load * 100, _load_b * 100, _fload * 100, _eload * 100, _dload * 100,
                 (unsigned long long)_dropped.load(), (unsigned long long)_fdropped.load(),
                 (unsigned long long)_edropped.load(), (unsigned long long)_ddropped.load(),
                 (unsigned long long)(_rx ? _rx->status().restarts : 0), (unsigned long long)_reopens.load(),
                 (unsigned long long)_repins.load(),
                 _vstat.locked ? "locked" : "searching", _vstat.carrier_hz, _vstat.clock_ppm, _vstat.evm_db,
-                (unsigned long long)_vstat.frames, (unsigned long long)_vstat.dropped, _fps, _gain_now, _level_rms, _level_a, _level_b);
+                (unsigned long long)_vstat.frames, (unsigned long long)_vstat.dropped, _fps, _gain_now, _level_rms, _level_a, _level_b,
+                _cpu * 100, _cpu_b * 100, _fcpu * 100, _ecpu * 100, _dcpu * 100, (unsigned long long)_usb_gaps[0].load(),
+                (unsigned long long)_usb_gaps[1].load(), (unsigned long long)_usb_gaps[2].load());
     }
   }
 }
@@ -571,9 +592,10 @@ void Radio::resample_b_loop() {
     std::vector<int16_t> iq_b = std::move(blk.iq_b);
     queue_block(blk);
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const double cpu = thread_cpu_s();
     l.lock();
     _bpool.push_back(std::move(iq_b));
-    _b_busy_s += s;
+    _b_busy_s += s, _b_cpu_s = cpu;
   }
 }
 
@@ -614,14 +636,18 @@ void Radio::gain_bank() {
 
 void Radio::frontend_loop() {
   boost_thread("front end");
-  const int core = fastest_core();  // the X925: the only core with margin for the front end (native/README.md)
-  KP_LOGI("radio: front end thread pinned to cpu%d: %s", core, keep_on_core(core) ? "ok" : "not pinned");
+  // One core faster than the rest (a phone's X925, the only one with margin for the front end: native/README.md):
+  // the front end stays on it. Cores alike (a Quest 3S): the scheduler's choice. Pinned to one of four there, the
+  // thread stood still for milliseconds whenever that core was given to something else.
+  bool alone = false;
+  const int fastest = fastest_core(&alone);
+  int core = -2;  // where it is kept: -1 nowhere, -2 not decided yet
   std::shared_ptr<hdz::FrontEnd> fe;  // shared with the batches the equalizer thread still holds
   uint64_t watch = 0;
   double busy = 0;
   int64_t t0 = now_ms(), t_pin = t0;
   auto t_prev = std::chrono::steady_clock::now();  // the block before: when it was taken, the cpu time then
-  double cpu_prev = thread_cpu_s();
+  double cpu_prev = thread_cpu_s(), cpu_t0 = cpu_prev;
   bool deep = false;  // the queue is half full and that was logged
   while (!_stop) {
     FBlock blk;
@@ -693,12 +719,21 @@ void Radio::frontend_loop() {
     const int64_t t = now_ms();
     if (t - t_pin >= 100) {  // Android resets the affinity as often as every second (vivo X200 Pro): check often
       t_pin = t;
-      if (keep_on_core(core) && _repins++ == 0) KP_LOGW("radio: front end thread moved off cpu%d by Android: re-pinned (counted in status)", core);
+      const int mode = _pin, want = mode > 0 || (mode < 0 && alone) ? fastest : -1;
+      if (want != core) {
+        core = want;
+        if (core < 0) any_core(), KP_LOGI("radio: front end thread not pinned");
+        else KP_LOGI("radio: front end thread pinned to cpu%d: %s", core, keep_on_core(core) ? "ok" : "not pinned");
+      } else if (keep_on_core(core) && _repins++ == 0) {
+        KP_LOGW("radio: front end thread moved off cpu%d by Android: re-pinned (counted in status)", core);
+      }
     }
     if (t - t0 >= 1000) {
       std::lock_guard<std::mutex> l(_m);
       if (fe) _vstat = fe->status();
       _fload = busy / ((t - t0) / 1000.0);
+      _fcpu = (cpu_prev - cpu_t0) / ((t - t0) / 1000.0);
+      cpu_t0 = cpu_prev;
       busy = 0;
       t0 = t;
     }
@@ -710,7 +745,9 @@ void Radio::equalize_loop() {
   double busy = 0;
   uint64_t link_packets = 0;  // of the front end whose data link _osd holds
   const void *link_fe = nullptr;
+  std::vector<std::vector<hdz::EqIn>> done;  // batches the front end's equalizer side gave back
   int64_t t0 = now_ms();
+  double cpu_t0 = thread_cpu_s();
   while (!_stop) {
     EBatch b;
     {
@@ -723,12 +760,9 @@ void Radio::equalize_loop() {
     }
     if (b.fe) {
       const auto ta = std::chrono::steady_clock::now();
-      if (b.gap) {  // symbols are missing: as an unlock, the frame in progress is dropped and the next start awaited
-        hdz::EqIn lost;
-        lost.kind = hdz::EqIn::Unlock;
-        b.fe->equalize(lost, _on_cells);
-      }
-      for (const auto &in : b.syms) b.fe->equalize(in, _on_cells);
+      if (b.gap) b.fe->equalize_gap();  // symbols are missing: as an unlock, the frame in progress is dropped and the next start awaited
+      done.clear();
+      b.fe->equalize(std::move(b.syms), _on_cells, done);  // (it keeps the batch a few rounds: hdz::EqIn)
       if (const hdz::Osd &o = b.fe->osd(); o.packets != link_packets || b.fe.get() != link_fe) {
         std::lock_guard<std::mutex> l(_m);
         if (o.serial != _osd.serial || b.fe.get() != link_fe) _osd_gen++;
@@ -737,12 +771,16 @@ void Radio::equalize_loop() {
       busy += std::chrono::duration<double>(std::chrono::steady_clock::now() - ta).count();
       b.fe.reset();
       std::lock_guard<std::mutex> l(_eqm);
-      if (_epool.size() < kEqQueue) _epool.push_back(std::move(b.syms));
+      for (auto &v : done)
+        if (_epool.size() < kEqQueue) _epool.push_back(std::move(v));
     }
     const int64_t t = now_ms();
     if (t - t0 >= 1000) {
       std::lock_guard<std::mutex> l(_m);
+      const double cpu = thread_cpu_s();
       _eload = busy / ((t - t0) / 1000.0);
+      _ecpu = (cpu - cpu_t0) / ((t - t0) / 1000.0);
+      cpu_t0 = cpu;
       busy = 0;
       t0 = t;
     }
@@ -800,7 +838,7 @@ void Radio::decode_loop() {
       hcv.notify_all();
     }
   });
-  double busy = 0;
+  double busy = 0, cpu_t0 = thread_cpu_s();
   int64_t t0 = now_ms();
   _fps_t0_ms = t0;
   _decoded_at_last = _decoded;
@@ -840,7 +878,10 @@ void Radio::decode_loop() {
       std::lock_guard<std::mutex> l(_m);
       _fps = static_cast<float>((d - _decoded_at_last) * 1000.0 / (t - t0));
       _decoded_at_last = d;
+      const double cpu = thread_cpu_s();
       _dload = busy / ((t - t0) / 1000.0);
+      _dcpu = (cpu - cpu_t0) / ((t - t0) / 1000.0);
+      cpu_t0 = cpu;
       busy = 0;
       t0 = t;
     }

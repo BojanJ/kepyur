@@ -5,8 +5,11 @@
 namespace kp {
 
 // The core with the highest cpufreq max frequency (the phone's X925), -1 if cpufreq is not readable.
-int fastest_core();
+// alone: whether no other core is as fast (a Quest 3S has four alike).
+int fastest_core(bool *alone = nullptr);
 // Pin the calling thread to `cpu` unless it already is pinned there alone. True when it changed the affinity.
 bool keep_on_core(int cpu);
+// The calling thread back on every core.
+void any_core();
 
 }  // namespace kp

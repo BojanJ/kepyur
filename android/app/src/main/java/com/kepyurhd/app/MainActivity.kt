@@ -111,6 +111,10 @@ class MainActivity : Activity() {
     /** adb shell am start -n com.kepyurhd.app/.MainActivity --ef gain 12 --ef record 2 --ei antennas 2
      *  (gain 999: follow the signal again; antennas 1: antenna A alone, the default) */
     private fun debugExtras(i: Intent) {
+        if (i.hasExtra("pin")) {  // --ei pin 1 | 0 | -1: Native.setPin
+            Native.setPin(i.getIntExtra("pin", -1))
+            Native.log("debug: pin ${i.getIntExtra("pin", -1)}")
+        }
         if (i.hasExtra("antennas")) {
             val n = i.getIntExtra("antennas", 1)
             Native.setAntennas(n)

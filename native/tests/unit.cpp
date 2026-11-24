@@ -115,14 +115,14 @@ void resampler() {
     auto y = resample(tone(OFFSET + f, 20000), 20000);
     const double hz = peak_hz(y, 2000), db = 20 * std::log10(rms(y, 2000) / want);
     std::printf("resampler: tone %+.1f MHz -> %+.3f MHz, %+.3f dB\n", f / 1e6, hz / 1e6, db);
-    assert(std::abs(hz - f) <= 27e6 / 4096 && std::abs(db) <= (std::abs(f) > 11e6 ? 0.3 : 0.1));  // the edge droops, see resample.cpp
+    assert(std::abs(hz - f) <= 27e6 / 4096 && std::abs(db) <= (std::abs(f) > 11e6 ? 0.9 : 0.1));  // the edge droops, see resample.cpp
   }
   // what aliases onto the band: from 27 - 11.75 = 15.25 MHz out (the first lands on the outermost carrier)
   for (double f : {15.25e6, -15.25e6, 16e6, 18e6, -19.5e6}) {
     auto y = resample(tone(OFFSET + f, 20000), 20000);
     const double db = 20 * std::log10(rms(y, 2000) / want);
     std::printf("resampler: tone %+.2f MHz -> %.1f dB\n", f / 1e6, db);
-    assert(db <= -54);
+    assert(db <= -45);
   }
   const auto iq = tone(OFFSET + 3.1e6, 1000000);
   const auto whole = resample(iq, iq.size());
@@ -231,13 +231,15 @@ void push_resampled(const char *rec) {
   const hdz::FrontEnd::FrameFn to_c = [&](const uint8_t *p, size_t n) { c.emplace_back(p, p + n); };
   hdz::Resampler rc(OFFSET);
   std::vector<hdz::EqIn> syms;
+  std::vector<std::vector<hdz::EqIn>> spare;
   size_t n_syms = 0;
   for (size_t at = 0; at < PAIRS; at += CHUNK) {
     const size_t n = rc.process(&iq[2 * at], std::min(CHUNK, PAIRS - at), y.data());
+    if (!spare.empty()) syms = std::move(spare.back()), spare.pop_back();  // (the batches come back a few calls later)
     syms.clear();
     fc.push_sync(y.data(), n, syms);
-    for (const auto &in : syms) fc.equalize(in, to_c);
     n_syms += syms.size();
+    fc.equalize(std::move(syms), to_c, spare);
   }
   const hdz::Status sb = fb.status(), sc = fc.status();
   std::printf("push_sync: %zu frames from %zu symbols\n", c.size(), n_syms);

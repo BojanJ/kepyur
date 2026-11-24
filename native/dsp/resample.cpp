@@ -47,14 +47,16 @@ void ramp(float *__restrict cr, float *__restrict ci, int n, double a, double b)
   extend(8, 16, 8, w8), extend(16, 32, 16, w16), extend(32, n, 32, w16 * w16);
 }
 
-// Kaiser-windowed sinc at UP x 40 MS/s, cutoff 13.15 MHz: at least 55 dB down from 15.25 MHz, which is where
+// Kaiser-windowed sinc at UP x 40 MS/s, cutoff 12.9 MHz: at least 46 dB down from 15.25 MHz, which is where
 // what would alias onto the occupied band starts (27 - 11.75 MHz, the outermost carrier and the carrier's own
-// offset). The passband is flat to 11 MHz and droops to -0.2 dB at 11.5 MHz and -0.5 dB at the outermost carrier:
-// the equalizer takes that out with the channel (signal and noise droop alike), and it buys 32 taps for 40.
+// offset). The passband is flat to 10 MHz and droops to -0.8 dB at 11.5 MHz and -1.3 dB at the outermost carrier:
+// the equalizer takes that out with the channel (signal and noise droop alike), and it buys 24 taps for 40.
+// (32 taps at 13.15 MHz, beta 5.1 gave 55 dB and -0.5 dB: a third more work in the two fullest threads of a Quest
+// with two antennas, for 9 dB on what is noise unless another transmitter sits 15 to 20 MHz away.)
 Resampler::Resampler(double offset_hz)
     : h_(size_t(UP) * TAPS), re_(TAPS - 1 + BLOCK), im_(TAPS - 1 + BLOCK), osc_r_(BLOCK), osc_i_(BLOCK), cycles_per_sample_(-offset_hz / 40e6) {
   const int len = UP * TAPS;
-  const double fs = 40e6 * UP, fc = 13.15e6 / fs, beta = 5.1, mid = (len - 1) / 2.0;
+  const double fs = 40e6 * UP, fc = 12.9e6 / fs, beta = 4.0, mid = (len - 1) / 2.0;
   std::vector<double> p(len);
   double sum = 0;
   for (int j = 0; j < len; j++) {
