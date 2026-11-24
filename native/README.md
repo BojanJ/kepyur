@@ -597,7 +597,7 @@ The resample figure with two antennas includes the wait for B's thread. Not trie
 
 **Live on the Quest 3S (2026-11-24 10:07, app in front, headset awake, cap read back 1.6512 GHz, VTX on R2 on the
 bench, `--ei antennas N`; `logs/20261124-1007-quest3s-two-antenna-live2/`, the first try with the waiting helper in
-`logs/20261124-0955-quest3s-two-antenna-live/`). Mean / max load of each thread from the status lines:**
+`logs/20261124-0953-quest3s-two-antenna-live/`). Mean / max load of each thread from the status lines:**
 
 | | resample | resample b | front end | equalize | decode | fps mean (min) | front-end blocks dropped |
 |---|---|---|---|---|---|---|---|
