@@ -101,6 +101,9 @@ void Radio::open(int fd) {
   s.freq = kRaceband[0].second;
   s.rate_sel = kRate;
   s.wide = true;
+  // 31 ms of queued USB reads at 40 MS/s: on a loaded Quest 3S the stream thread is away > 8 ms a few times a
+  // minute and the default 256 (10 ms) then missed the chip's deadline (2026-11-24)
+  s.depth = 768;
   {
     std::lock_guard<std::mutex> l(_m);
     s.agc = _gain_db < 0;
