@@ -171,11 +171,7 @@ class ChannelPanel(ctx: Context, private val onPick: (Pilot) -> Unit, onRescan: 
         empty.addView(emptyBody.apply {
             maxLines = 3; gravity = Gravity.CENTER; setLineSpacing(0f, 1.45f)
         }, LayoutParams(-2, -2).apply { topMargin = dp(8f) })
-        empty.addView(LinearLayout(ctx).apply {
-            addView(emptyScan, LayoutParams(-2, dp(48f)))
-            addView(small(secondaryButton(ctx, "Tune manually") { onTuneManually() }),
-                LayoutParams(-2, dp(48f)).apply { marginStart = dp(8f) })
-        }, LayoutParams(-2, -2).apply { topMargin = dp(14f) })
+        empty.addView(emptyScan, LayoutParams(-2, dp(48f)).apply { topMargin = dp(14f) })
         addView(FrameLayout(ctx).apply {
             addView(list, FrameLayout.LayoutParams(-1, -1))
             addView(empty, FrameLayout.LayoutParams(-1, -1))
