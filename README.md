@@ -125,6 +125,17 @@ session begins: 2 min after, the level stayed at 4 (1.92 GHz, cores 86 % busy), 
 two reopens included. Not measured: longer, in flight, with passthrough on. The margin is still
 thin. (`debug.oculus.cpuLevel`, if set over adb, pins the CPU until a reboot and hides all of this.)
 
+## Known issues
+
+**On a Quest the picture freezes for about 2.5 s, once every one to four minutes.** The adapter stops
+sending samples in the middle of the stream (the "jam"). The app notices after 0.2 s, tries a restart,
+then reopens the adapter (1.6-1.9 s) and carries on; the last frame stays up meanwhile. Seen on a
+Quest 3S with analog and with HDZero, and with both adapters tried (`2357:0138`, `2357:0115`); not on
+the desktop (15 minutes without one). How often depends on the USB-C adapter between the headset and
+the Wi-Fi adapter: 0.9 a minute with one, 0.26 with another (2026-11-30), so try another one, or a
+shorter path. The cause is not confirmed: what was measured and ruled out is in
+[`native/dsp/hdz/README.md`](native/dsp/hdz/README.md), "Quest 3S".
+
 ## Desktop bench
 
 ```sh

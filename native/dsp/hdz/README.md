@@ -452,6 +452,34 @@ when the receiver gives up; status `reopens`. Three reopens in a row without a b
 the Quest's logs that should be about 0.6 s to notice plus 1.6 s of bring-up without a picture per jam. `hdz_sim`
 with `HDZ_SIM_JAM_S=3` plays a jam (ctest `sim`).
 
+**The jam, 2026-11-30 (Quest 3S, immersive build, R2 on two antennas, `2357:0138`, no hub; still open).** The
+recovery works: 28 jams that day, 28 reopens (1.6–1.9 s each; about 2.5 s without a new frame with the 0.2 s to
+notice and the failed restart). Jams come at random, with no pattern in how long the stream had run (0.7 s to
+213 s). For two of them a diagnostic build added the stream's last moments to the fault text (not kept in the
+tree: the last gain transfer's distance in banks, the last 8 banks' ship / end times and the host's wait for
+each, and the chip's state read at the first fault instead of only after the restart):
+
+- The chip's program stands in its send loop on exactly the packet the host waits for (`seq` = the host's bank,
+  `r294` = that chunk's request with bit 16 still set). Nothing was lost on the way: the send engine did not
+  finish a packet it was given. `r288` and `r284` read 0 then; `r288` bit 7 shows only after the restart.
+- No gain write near: the last one 0.64 s and 7.2 s before.
+- Nothing leads up to it: the last 8 banks shipped in 167–177 µs (budget 184.8) and the host took each within
+  0.0–0.8 ms.
+- Not the CPU: with the cores no longer dipping (README, "On the Quest") the rate was the same.
+- No kernel message at any jam (dwc3 / xhci-hcd in logcat); the adapter's sysfs attributes and debugfs are not
+  readable from the adb shell.
+- The rate follows the USB-C adapter in the path: 13 jams in 14.8 min of watching with one, 4 in 15.5 min with
+  another (about a 2 % chance of that by luck).
+
+Unproven reading: a USB 3 link error on a data packet, and the chip's USB 3 side not surviving the retry. It
+would fit the rate (one in about 10¹¹ bits), the dependence on the port and the cable path, wifi-sdr's finding
+that larger packets wedge sooner, and USB 2 never doing it. Two rarer faults that a plain restart recovers may
+be the same error ending better: a bank 3–260 µs late (`deadline: bank N ended 188.4 us after due`), and once a
+transfer 8 bytes longer than its packet (`framing: … len 16384`). Not done: a deliberately worse cable path on
+the Quest (the rate should jump); the port's link error count on a PC while streaming through the same adapter
+(`/sys/kernel/debug/usb/xhci/*/ports/port*/portli`, root); an endpoint reset (`libusb_clear_halt` on 0x84) at
+a jam instead of the reopen.
+
 ## Data link: status and OSD (2026-11-22)
 
 The VTX's status and the flight controller's OSD characters travel beside the picture, on carriers −9, −10, −11
