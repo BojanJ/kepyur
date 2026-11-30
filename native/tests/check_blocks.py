@@ -11,7 +11,7 @@ import tempfile
 
 import numpy as np
 
-REF = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "spike", "out", "ref")
+REF = os.path.join(os.environ.get("KEPYUR_HDZ_SPIKE") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "kepyur-hd", "spike"), "out", "ref")
 NAMES = ["r1-g12", "colours", "gratings-22", "edges-05", "levels-10"]
 
 

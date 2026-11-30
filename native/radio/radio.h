@@ -1,9 +1,14 @@
-// kepyur radio: one RTL8812BU (wifi-sdr Receiver) + a DSP thread. Modes:
-//   scan   - sweep the analog FPV bands at 40 MS/s, list pilots (humps that pass a sync check)
-//   watch  - tune to one pilot and decode its video (frames to the FrameSink)
+// kepyur radio: one RTL8812BU (wifi-sdr Receiver) + a DSP thread, for two systems: analog FPV and HDZero. Modes:
+//   scan   - analog: sweep the analog FPV bands, list humps that pass a sync check; HDZero: tune R1..R8 in turn,
+//            list the channels where the decoder locks. Either or both, into one list of pilots.
+//   watch  - tune to one frequency and decode its video as analog or as HDZero (frames to the FrameSink),
+//            whether or not a scan found anything there
 //   test   - stream at a given rate and only count banks (USB/controller soak, no DSP)
-// The Receiver's sink only copies banks into a queue (wifi-sdr rule); everything else runs on the DSP thread.
+// The Receiver's sink only copies banks into a queue (wifi-sdr rule); everything else runs on the DSP thread and
+// the threads after it. radio.cpp: what both systems share. watch_analog.cpp, watch_hdz.cpp: each system's watch
+// pipeline and scan step. The web version is built without HDZero (WebUSB carries 20 MS/s, HDZero needs 40).
 #pragma once
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -11,13 +16,27 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <ostream>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "combine.h"
+#include "rules.h"
 #include "spectrum.h"
 #include "video.h"
+
+#ifndef KP_HDZ
+#ifdef __EMSCRIPTEN__
+#define KP_HDZ 0
+#else
+#define KP_HDZ 1
+#endif
+#endif
+#if KP_HDZ
+#include "hdz.h"
+#include "resample.h"
+#endif
 
 namespace wsdr {
 class Receiver;
@@ -25,17 +44,10 @@ class Receiver;
 
 namespace kp {
 
-struct Pilot {
-  double mhz = 0;        // measured carrier
-  std::string name;      // nearest standard channel ("R4"), "" if none
-  std::string std_name;  // NTSC / PAL
-  float snr_db = 0;
-  float lock = 0;
-  int64_t seen_ms = 0;   // steady-clock ms of the last scan that saw it
-};
-
 class Radio {
 public:
+  using Clock = std::chrono::steady_clock;
+  // Frames of both systems: analog 720 x 480 / 576 with its standard, HDZero 960 x 720 with std = nullptr.
   explicit Radio(FrameSink frames);
   ~Radio();
   Radio(const Radio &) = delete;
@@ -48,41 +60,68 @@ public:
   bool is_open() const;
   bool superspeed() const;
 
-  // Then watch prefer_hz if found (or, with nothing found, anyway), else the previous pilot again, else the
-  // strongest found. prefer_hz 0: the pilot being watched.
-  void scan(double prefer_hz = 0);
-  void watch(double hz);
+  // Scan the systems asked for (kAnalog, kHdz or kBoth; HDZero's R1..R8 first, then the analog sweep), then
+  // watch (rules.h next_watch): the pilot at prefer_hz / prefer_kind if listed (prefer_hz 0: what is being
+  // watched), else the best seen in this scan, else prefer_hz anyway, else idle. The list keeps what earlier
+  // scans found.
+  void scan(int systems = kBoth, double prefer_hz = 0, Kind prefer_kind = Kind::Analog);
+  // Tune to hz and decode it as `kind`. Needs no scan and nothing has to be there.
+  void watch(double hz, Kind kind);
   void stream_test(int rate_sel, double seconds);
   void idle();
-  // Debug: the rate watch uses (1 = 40 MS/s, the default; 2 = 20 MS/s); takes effect on the next watch().
-  // Also clears a 20 MS/s fallback.
+  // Debug, analog: the rate watch uses (1 = 40 MS/s, the default; 2 = 20 MS/s); takes effect on the next
+  // watch(). Also clears a 20 MS/s fallback. HDZero is always watched at 40 MS/s.
   void set_watch_rate(int rate_sel);
-  // Debug: gain for the next tune: < 0 = the chip's AGC, else fixed gain in dB (CCA off, IGI pinned).
+  // Gain from the next tune on. >= kGainAuto (the default): each system's own way, analog the chip's AGC,
+  // HDZero following the signal level from kGainStart (rules.h GainControl; the chip's AGC steps upset its
+  // equaliser). 0 .. 49: fixed, dB, both systems. < 0: the chip's AGC for both (debug).
+  static constexpr double kGainAuto = 999, kGainStart = 12;
   void set_gain(double db);
-  // NTSC chroma comb (DecoderOpts::comb), taken at the next watch(): fewer rainbows on fine detail and OSD
-  // text, ~60 % more decode CPU. Off by default. Android: Native.setComb (the "comb" debug extra).
+  // Analog: NTSC chroma comb (DecoderOpts::comb), taken at the next watch(): fewer rainbows on fine detail and
+  // OSD text, ~60 % more decode CPU. Off by default.
   void set_comb(bool on);
-  // 1 (the default): antenna A. 2: both of the adapter's antennas, added in phase (dsp/combine.h): through
-  // fades one antenna does not ride out, for more demod CPU. From the next watch on; the scan listens on A.
+  // 1 (the default): antenna A. 2: both of the adapter's antennas combined (analog: added in phase,
+  // dsp/combine.h; HDZero: carrier by carrier), through fades one antenna does not ride out, for more CPU. An
+  // adapter with one path runs 1 and says so in the log. From the next watch on; the scan listens on A.
   void set_antennas(int n);
-  // Debug: save the next `seconds` of watched IQ as PREFIX.cs16 + PREFIX.json (kp_replay reads them). With two
-  // antennas B goes beside it as PREFIX-b.cs16 (kp_replay PREFIX.cs16 --b PREFIX-b.cs16).
+  // Debug: save the next `seconds` of watched IQ as PREFIX.cs16 + PREFIX.json (kp_replay / hdz_replay read
+  // them). With two antennas B goes beside it as PREFIX-b.cs16 (the replay tools' --b).
   void record(double seconds, const std::string &prefix);
 
   // Status "latency", ms, the mean over the last second's frames: how old the picture is when it is handed to
-  // the screen, as the sum of
+  // the screen, as a sum of stages. Analog:
   //   usb_q    the bank that completed the field waiting for the DSP thread      (measured)
   //   demod    that bank through unpack, combine and demod                       (measured)
   //   decode_q its samples waiting for the decode thread                         (measured)
   //   decode   from there to the frame going to the FrameSink                    (measured)
   //   field    the picture's mean age when its field is complete: the field's last line is new, its first
   //            most of a field old (from the standard's line counts, not measured: NTSC 7.9, PAL 9.4)
+  // HDZero, of the bank whose symbols completed the frame:
+  //   usb_q     waiting for the DSP thread                                       (measured)
+  //   resample  through unpack and the resampler(s), to the front end's queue    (measured)
+  //   front_end waiting there and through the front end, to the equalizer's queue (measured)
+  //   equalize  waiting there and through the equalizer, to the decode queue     (measured)
+  //   decode_q, decode  as analog                                                (measured)
+  //   frame    the picture's mean age when its frame is complete: half a frame, and the symbols the equalizer
+  //            waits for after a frame's last before it finishes that one (from the decoder's constants: 8.9)
+  // Both:
   //   display  what the FrameSink's owner reports with note_display (the app: until the frame is posted to
   //            the screen's queue); 0 if it does not
-  // Not in it: the adapter and USB before a bank arrives (a bank is 0.2 ms), the screen after the post.
+  // Not in it: the camera and the transmitter, the adapter and USB before a bank arrives (a bank is 0.2 ms),
+  // the screen after the post.
   void note_display(double ms) { _display_ms = static_cast<float>(ms); }
-  std::string status_json();   // for the UI (polled)
+  // For the UI (polled). "watch" (while watching) has the same keys for both systems; the rest is each
+  // system's own detail under its own names.
+  std::string status_json();
   std::vector<Pilot> pilots();
+#if KP_HDZ
+  // Debug, HDZero: the front-end thread on the fastest core: 1 always, 0 never, -1 (the default) when one core
+  // is faster than all the others. Takes effect within 0.1 s.
+  void set_pin(int mode) { _pin = mode; }
+  // The watched HDZero VTX's data link (its status, the OSD screen). Returns a number that changes whenever the
+  // screen does (also when the watch changes: the screen is then empty).
+  uint32_t osd(hdz::Osd &out);
+#endif
 
 private:
   enum class Mode { Idle, Scan, Watch, Test };
@@ -91,22 +130,37 @@ private:
     uint64_t seq;
     uint32_t gen;
     double fs, centre_hz, shift_hz;
-    std::chrono::steady_clock::time_point t;  // when it arrived
+    Clock::time_point t;  // when it arrived
   };
+  struct ScanStep {
+    Kind kind;
+    double hz;         // what to tune to: analog the centre of a 40 MHz span, HDZero the carrier
+    const char *name;  // HDZero: the channel
+  };
+
+  // ---- shared (radio.cpp) ----
   void dsp_loop();
-  void decode_loop();
   void on_bank(const uint8_t *b, size_t n, uint64_t seq, uint32_t gen, double fs, double centre, double shift);
-  void tune(double hz, int rate_sel);
-  void handle_watch(Bank &b);
-  bool watch_fault(double hz);
-  void measure_snr(const std::vector<cf> &iq, double fs);
-  void record_bank(const Bank &b);
+  void tune(double hz, int rate_sel, Kind kind);
   void handle_scan(Bank &b);
+  ScanStep scan_next();  // the step in hand, done capturing; starts the retune to the one after it
+  void scan_found(const std::vector<Pilot> &found);  // a step's sightings into the list; after the last step, what next
   void handle_test(Bank &b);
-  void scan_step_done();
-  void unpack(const Bank &b, std::vector<cf> &out, std::vector<cf> *out_b = nullptr);
+  // Debug recording, by the watch in hand: record_begin gives how many of this bank's ns samples to write to
+  // _rec (and _rec_b), 0 when none; record_wrote closes the take when it is complete.
+  size_t record_begin(const Bank &b, size_t ns, bool two);
+  void record_wrote(size_t ns);
   void start_stream();
   bool reopen();  // DSP thread: a fresh bring-up of the adapter, same settings. False if it could not.
+  // What the status's "watch" says of the watch in hand, by its system (under _m).
+  struct WatchNow {
+    bool locked;
+    float fps;
+    int bars;           // 0 while not locked
+    double load;        // the busiest stage
+    double latency_ms;  // 0: none yet
+  };
+  uint64_t drops() const;  // every queue's, since open()
 
   FrameSink _frames;
   std::unique_ptr<wsdr::Receiver> _rx;
@@ -117,15 +171,17 @@ private:
   Mode _mode = Mode::Idle;
   uint64_t _mode_epoch = 0;  // bumped on every mode change; the DSP thread restarts its state
   double _watch_hz = 0, _req_hz = 0;
+  Kind _watch_kind = Kind::Analog;
   int _req_rate = 1;
-  int _watch_rate = 1;
-  bool _fallback = false;  // 40 MS/s kept faulting during a watch: watch at 20 MS/s until open() / set_watch_rate()
-  double _gain_db = -1;
-  bool _comb = false;
-  bool _watch_comb = false;  // _comb as of the current watch (DSP thread only)
+  int _scan_systems = kBoth;
+  double _resume_hz = 0;
+  Kind _resume_kind = Kind::Analog;
+  double _gain_db = kGainAuto;
+  double _gain_now = -1, _gain_max = 0;  // status: the gain in use (-1: the chip's AGC); the receiver's range
   int _ants_req = 1, _paths = 1;  // set_antennas; what the adapter has
   std::atomic<int> _ants{1};      // what the watch runs (DSP thread writes)
-  float _ant_snr[2] = {};         // each antenna's carrier over noise as the combiner sees it, dB
+  FaultWindow _faults;            // stream restarts in this watch
+  uint64_t _dropped_at_watch = 0; // every queue's drops when this watch began
   // recording (DSP thread writes; the request is under _m)
   double _rec_req_s = 0;
   std::string _rec_req_prefix;
@@ -148,54 +204,22 @@ private:
 
   std::thread _dsp;
   std::atomic<bool> _stop{false};
-
-  // decode thread: watch mode runs demod on the DSP thread and the video decoder here (two cores)
-  struct DBlock {
-    std::shared_ptr<FrontEnd> fe;
-    std::vector<float> d;
-    float usb_q_ms, demod_ms;                      // its bank's wait for the DSP thread, its time there
-    std::chrono::steady_clock::time_point t_done;  // when the DSP thread queued it
-  };
-  // latency (see note_display): the block being decoded (decode thread), sums over this second's frames
-  // (decode thread), the last second's means (under _m): usb_q, demod, decode_q, decode, field
-  void on_frame(const Frame &f);
-  float _lat_blk[3] = {};
-  std::chrono::steady_clock::time_point _lat_t;
-  double _lat_sum[5] = {};
-  int _lat_n = 0;
-  float _lat[5] = {};
-  std::atomic<float> _display_ms{0};
-  std::thread _decoder;
-  std::mutex _dqm;
-  std::condition_variable _dqcv;
-  std::deque<DBlock> _dq;
-  std::vector<std::vector<float>> _dpool;
-  std::atomic<uint64_t> _ddropped{0};
-  double _dload = 0;
+  std::atomic<float> _display_ms{0};  // note_display
+  // The system whose frames go to the sink (a Kind), -1 while nothing is watched: a frame still on its way
+  // through the pipeline of the watch before is not shown as this one's.
+  std::atomic<int> _live{-1};
 
   // DSP-thread state
   uint64_t _epoch_seen = ~0ull;
-  std::shared_ptr<FrontEnd> _fe;
-  uint32_t _fe_gen = ~0u;
-  std::deque<int64_t> _watch_faults;  // ms of the stream restarts seen in this watch at 40 MS/s
-  // live SNR of the watched carrier: a spectrum of kPsdSpan of IQ every kSnrEveryMs
-  std::unique_ptr<Psd> _snr_psd;
-  size_t _snr_have = 0, _snr_need = 0;
-  int64_t _snr_t_ms = 0;
-  float _snr_db = -1;  // < 0: none yet (under _m)
-  double _fe_fs = 0, _fe_shift = 0;
-  std::vector<cf> _iq, _iq_b;           // the bank in hand; antenna B's (two antennas)
-  std::unique_ptr<Combiner> _combiner;  // two antennas: built with the decoder
+  uint32_t _gen_seen = ~0u;  // the stream the watch last had a bank of (~0: none, a reopen sets it so)
+  GainControl _agc;          // HDZero's gain follower (here: tune() reads it)
   // scan
-  std::vector<double> _plan;
+  std::vector<ScanStep> _plan;
   size_t _step = 0;
   int _settle = 0;
   uint64_t _cap_last_seq = 0;
-  std::vector<std::complex<int16_t>> _cap;
-  size_t _cap_need = 0;
-  double _cap_centre = 0;
-  std::vector<Hump> _humps;  // this step's candidates (from the first kPsdSpan of the capture)  // hardware centre of the capture (humps are measured from it)
-  double _resume_hz = 0;
+  double _cap_centre = 0;  // hardware centre of the capture
+  int64_t _scan_t0_ms = 0;
   // test
   uint64_t _test_banks = 0, _test_gaps = 0, _test_last_seq = 0, _test_runs = 0;
   uint32_t _test_gen = 0;
@@ -206,16 +230,199 @@ private:
   double _busy_s = 0, _load = 0;
   // under _m: each thread's cpu time over the wall clock, beside its load (busy by the wall clock). Load well over
   // this: the thread waited for a core while it had work.
-  double _cpu = 0, _dcpu = 0;
+  double _cpu = 0;
   int64_t _load_t0_ms = 0;
   uint64_t _status_ticks = 0;
+
+  // ---- analog (watch_analog.cpp) ----
+  void reset_analog();           // DSP thread, on a mode change
+  int begin_watch_analog();      // DSP thread: a new analog watch, before its tune; the rate to tune at
+  void watch_analog(Bank &b);
+  void tick_analog();            // DSP thread, once a second, under _m
+  void log_status_analog();      // under _m
+  void status_analog(std::ostream &o);  // under _m: "video" and the pipeline's numbers
+  WatchNow now_analog();
+  void decode_analog_loop();
+  void on_frame(const Frame &f);
+  bool watch_fault(double hz);
+  void measure_snr(const std::vector<cf> &iq, double fs);
+  void scan_analog(Bank &b);
+  void scan_analog_done();
+  void unpack(const Bank &b, std::vector<cf> &out, std::vector<cf> *out_b = nullptr);
+
+  int _watch_rate = 1;
+  bool _fallback = false;  // 40 MS/s kept faulting during a watch: watch at 20 MS/s until open() / set_watch_rate()
+  bool _comb = false;
+  bool _watch_comb = false;  // _comb as of the current watch (DSP thread only)
+  float _ant_snr[2] = {};    // each antenna's carrier over noise as the combiner sees it, dB
+  // decode thread: watch mode runs demod on the DSP thread and the video decoder here (two cores)
+  struct DBlock {
+    std::shared_ptr<FrontEnd> fe;
+    std::vector<float> d;
+    float usb_q_ms, demod_ms;      // its bank's wait for the DSP thread, its time there
+    Clock::time_point t_done;      // when the DSP thread queued it
+  };
+  // latency (see note_display): the block being decoded (decode thread), sums over this second's frames
+  // (decode thread), the last second's means (under _m): usb_q, demod, decode_q, decode, field
+  float _lat_blk[3] = {};
+  Clock::time_point _lat_t;
+  double _lat_sum[5] = {};
+  int _lat_n = 0;
+  float _lat[5] = {};
+  std::thread _decoder;
+  std::mutex _dqm;
+  std::condition_variable _dqcv;
+  std::deque<DBlock> _dq;
+  std::vector<std::vector<float>> _dpool;
+  std::atomic<uint64_t> _ddropped{0};  // decode queue drops, either system's
+  double _dload = 0, _dcpu = 0;        // under _m
+  // DSP-thread state
+  std::shared_ptr<FrontEnd> _fe;
+  // live SNR of the watched carrier: a spectrum of kPsdSpan of IQ every kSnrEveryMs
+  std::unique_ptr<Psd> _snr_psd;
+  size_t _snr_have = 0, _snr_need = 0;
+  int64_t _snr_t_ms = 0;
+  float _snr_db = -1;  // < 0: none yet (under _m)
+  double _fe_fs = 0, _fe_shift = 0;
+  std::vector<cf> _iq, _iq_b;           // the bank in hand; antenna B's (two antennas)
+  std::unique_ptr<Combiner> _combiner;  // two antennas: built with the decoder
+  // scan
+  std::vector<std::complex<int16_t>> _cap;
+  size_t _cap_need = 0;
+  std::vector<Hump> _humps;  // this step's candidates (from the first kPsdSpan of the capture)
   // video stats for status
   DecoderStats _vstats;
   uint64_t _frames_at_last = 0;
   int64_t _fps_t0_ms = 0;
   float _fps = 0;
+
+#if KP_HDZ
+  // ---- HDZero (watch_hdz.cpp) ----
+  // A watch decodes on five threads (six with two antennas: the second antenna's resampler is a stage of its own
+  // after the DSP thread): the DSP thread resamples (40 -> 27 MS/s), the front-end thread (pinned to the fastest
+  // core where one is) finds and corrects each symbol, the equalizer thread turns the symbols into each frame's
+  // picture stream, the decode thread and its helper share the rows of the block decoder (picture stream -> RGBX
+  // frame, to the FrameSink). No single core keeps up with the whole decoder, and a Quest 3S core held at
+  // 1.65 GHz not with the front end and equalizer together (dsp/hdz/README.md). The threads start with open()
+  // and wait while nothing is watched as HDZero.
+  void start_hdz();              // open(): the threads
+  void stop_hdz();               // close(), after the DSP thread is gone
+  void reset_hdz();              // DSP thread, on a mode change
+  void begin_watch_hdz();        // DSP thread: a new HDZero watch, before its tune
+  void watch_hdz(Bank &b);
+  void tick_hdz(double dt);      // DSP thread, once a second
+  void log_status_hdz();         // under _m
+  void status_hdz(std::ostream &o);  // under _m: "video", "link" and the pipeline's numbers
+  WatchNow now_hdz();
+  void resample_b_loop();
+  void gain_bank();  // DSP thread: the level of the bank in _hiq, and the gain that follows it
+  void frontend_loop();
+  void equalize_loop();
+  void decode_hdz_loop();
+  void on_cells(const uint8_t *cells, size_t n);  // equalizer thread: one frame's picture stream -> decode queue
+  void scan_hdz(Bank &b);
+  void scan_hdz_done();
+
+  // latency: when the bank a block came from arrived, was taken by the DSP thread, and when what was made of it
+  // was queued for the front end, the equalizer, the decode thread
+  using Stamps = std::array<Clock::time_point, 5>;
+  double _level_rms = 0;              // status: the level of the last stretch
+  double _level_a = 0, _level_b = 0;  // each antenna's (two antennas; _level_rms is the larger)
+  // front-end thread: 27 MS/s blocks from the DSP thread's resampler, one per bank
+  struct FBlock {
+    std::vector<std::complex<float>> y, y_b;  // y_b: antenna B, the same length (empty with one antenna)
+    std::vector<int16_t> iq_b;                // antenna B's bank, on its way to its resampler (_bq only)
+    uint64_t watch;  // which watch it belongs to (a new one builds a new front end)
+    double shift;    // where the carrier was before the resampler moved it to 0 Hz (the front end's offset)
+    Stamps ts;
+  };
+  static constexpr size_t kFrontEndQueue = 256;  // ~50 ms
+  std::thread _frontend;
+  std::mutex _fqm;
+  std::condition_variable _fqcv;
+  std::deque<FBlock> _fq;
+  std::vector<std::vector<std::complex<float>>> _fpool;
+  void recycle(FBlock &f);  // its buffers back to _fpool (under _fqm)
+  void queue_block(FBlock &blk);  // to the front end (drops the oldest when its queue is full)
+  std::atomic<int> _pin{-1};  // set_pin
+  std::atomic<uint64_t> _fdropped{0}, _repins{0};  // _repins: times Android moved the front end off its core
+  double _fload = 0;  // under _m
+
+  // equalizer thread: the front end's symbols, one batch per block, with the front end that made them
+  struct EBatch {
+    std::shared_ptr<hdz::FrontEnd> fe;
+    std::vector<hdz::EqIn> syms;
+    bool gap;  // batches before this one were dropped: the frame in progress is lost
+    Stamps ts;
+  };
+  static constexpr size_t kEqQueue = 256;  // ~50 ms, about 5 symbols (43 kB) each
+  std::thread _equalizer;
+  std::mutex _eqm;
+  std::condition_variable _eqcv;
+  std::deque<EBatch> _eq;
+  std::vector<std::vector<hdz::EqIn>> _epool;
+  std::atomic<uint64_t> _edropped{0};
+  double _eload = 0;  // under _m
+  Stamps _eq_ts{};    // equalizer thread: the batch in hand's
+
+  // decode thread (and the helper it starts): picture streams from the equalizer, one per frame
+  struct HFrame {
+    std::vector<uint8_t> cells;
+    Stamps ts;
+  };
+  static constexpr size_t kDecodeQueue = 4;
+  std::thread _hdecoder;
+  std::mutex _hdqm;
+  std::condition_variable _hdqcv;
+  std::deque<HFrame> _hdq;
+  std::vector<std::vector<uint8_t>> _hdpool;
+  std::atomic<uint64_t> _decoded{0};
+  double _hdload = 0;  // under _m: the decode thread's share of time on frames (the helper is busy about as long)
+  // latency, the last second's means (under _m): usb_q, resample, front_end, equalize, decode_q, decode, frame
+  float _hlat[7] = {};
+
+  // DSP-thread state
+  std::unique_ptr<hdz::Resampler> _rs;
+  bool _two = false;  // this watch runs both antennas
+  hdz::FrontEnd::FrameFn _on_cells;  // used by the equalizer thread
+  uint64_t _watch_id = 0;
+  double _rs_shift = 0;
+  std::vector<int16_t> _hiq;    // the bank as int16 I, Q (LA value x 16, as .cs16 recordings)
+  std::vector<int16_t> _hiq_b;  // antenna B's
+  // antenna B's resampler: a thread between the DSP thread and the front end's queue. Blocks come with antenna A
+  // done and B's bank beside it. The DSP thread waits when this queue is full, it never drops: the two resamplers
+  // must see the same banks to stay in step (what is lost then is lost before both, in the bank queue).
+  static constexpr size_t kBQueue = 16;  // ~3 ms
+  std::thread _dsp_b;
+  std::mutex _bm;
+  std::condition_variable _bcv;
+  std::deque<FBlock> _bq;
+  std::vector<std::vector<int16_t>> _bpool;
+  bool _b_quit = false;                // under _bm
+  double _b_busy_s = 0, _load_b = 0;   // under _bm; under _m
+  double _b_cpu_s = 0;                 // under _bm: the cpu time that thread has had
+  double _cpu_b_t0 = 0;                // DSP thread: _b_cpu_s a second ago
+  double _lv_power = 0, _lv_power_b = 0;  // sum of I^2 + Q^2 over the stretch so far, each antenna
+  int _lv_banks = 0;
+  // scan
+  std::vector<int16_t> _hcap;
+  double _cap_shift = 0;
+  // status
+  double _cpu_b = 0, _fcpu = 0, _ecpu = 0, _hdcpu = 0;  // under _m
+  hdz::Status _vstat{};  // under _m
+  hdz::Osd _osd{};       // under _m: the watched front end's, copied by the equalizer thread
+  uint32_t _osd_gen = 0; // under _m
+  float _hfps = 0;       // under _m
+#endif
 };
 
 int64_t now_ms();
+// For the radio's own files:
+constexpr double kFs = 40e6;
+constexpr int kSettleBanks = 40;  // ~8 ms after a retune
+double thread_cpu_s();  // cpu time this thread has had: against the wall clock it tells a slow path from not running
+// Raise this thread's priority (the USB stream thread must never miss a chip deadline; the DSP thread must keep
+// up). Best effort: logs what the OS allowed.
+void boost_thread(const char *what, int nice = -10);
 
 }  // namespace kp

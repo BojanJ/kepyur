@@ -1,9 +1,11 @@
 # kepyur
 
-Android analog FPV receiver for spectating. A TP-Link Archer T4U v3 (RTL8812BU) plugged into the phone
-streams 40 MS/s raw IQ through [wifi-sdr](https://github.com/snokvist/wifi-sdr) (fork:
+Android FPV receiver for spectating: analog and HDZero. A TP-Link Archer T4U v3 (RTL8812BU) plugged into the
+phone streams 40 MS/s raw IQ through [wifi-sdr](https://github.com/snokvist/wifi-sdr) (fork:
 `gilankpam/wifi-sdr`, branch `kepyur-android`) and [devourer](https://github.com/OpenIPC/devourer); kepyur
-scans the 5.8 GHz bands for analog video, lists the pilots, and decodes the picked one in colour (NTSC and PAL; grey when the colour burst is too weak).
+scans the 5.8 GHz bands for analog video and R1..R8 for HDZero, lists the pilots of both in one list, and decodes
+the picked one: analog in colour (NTSC and PAL; grey when the colour burst is too weak), HDZero at 960 x 720 with
+its OSD.
 
 The TP-Link Archer T3U (`2357:012d`) and T3U Plus (`2357:0138`) carry the same chip and should work the same
 way, but are untested so far: reports welcome.
@@ -28,13 +30,35 @@ Rebuilt by CI (`.github/workflows/pages.yml`) on every push to `main`. Firefox a
 On screen: the OSD pill (channel, frequency, SNR, decode → screen latency) can be dragged, ✕ / **O** hides it;
 ⚙ (top right) has Channels and Scan; full screen bottom right or **F**.
 
+## HDZero
+
+The HDZero decoder came from a separate project (kepyur-hd) and lives in `native/dsp/hdz/`; its notes and
+measurements (speed, gain, two antennas, Quest 3S) are in [`native/dsp/hdz/README.md`](native/dsp/hdz/README.md),
+written before the merge (paths in it are that project's). One radio serves both systems:
+
+- **Scan** for analog, HDZero or both (`Radio::scan(systems)`): HDZero's eight channels first (a third of a
+  second), then the analog sweep. Each pilot in the list carries its kind and 1..4 signal bars (analog from its
+  SNR, HDZero from its EVM). Neither scan lists the other system's carrier (checked on recordings of both).
+- **Watch** any frequency as either system (`Radio::watch(hz, kind)`), whether or not a scan found anything there.
+- **Status**: `watch` has the same keys for both systems (kind, channel, locked, fps, bars, antennas, latency,
+  load, drops, USB state); each system's own numbers are beside it (`native/radio/radio.h`).
+- The web version stays analog only: HDZero needs 40 MS/s, WebUSB carries 20.
+
+Until the app's screen is redone the HDZero side is reached through the same list (rows say `HDZero`), and from
+adb: `scripts/phone.sh scan analog|hdz|both`, `scripts/phone.sh tune 5769 hdz`.
+
 ## Layout
 
-- `native/dsp/` — video decoder (FM discriminator, sync, fields), spectrum + pilot finding. No hardware.
-- `native/radio/` — the adapter (wifi-sdr `Receiver`) + a DSP thread: scan, watch, stream test.
+- `native/dsp/` — analog video decoder (FM discriminator, sync, fields), spectrum + pilot finding. No hardware.
+- `native/dsp/hdz/` — HDZero decoder (resampler, OFDM front end, equalizer, block decoder, data link / OSD).
+- `native/radio/` — the adapter (wifi-sdr `Receiver`) + a DSP thread: scan, watch, stream test. `radio.cpp` is
+  what both systems share, `watch_analog.cpp` and `watch_hdz.cpp` each system's pipeline, `rules.cpp` the list
+  and what is watched after a scan.
 - `native/jni/` — the app's native side; frames go straight to the video Surface.
-- `native/tools/` — desktop: `kp_replay` (recordings), `kp_live` (adapter on this PC), `kp_sim` (kp_live
-  against a recording played back as a tunable adapter).
+- `native/tools/` — desktop: `kp_replay` / `hdz_replay` (recordings), `kp_live` (adapter on this PC), `kp_sim`
+  (kp_live against a recording played back as a tunable adapter).
+- `native/tests/` — `ctest -L kp` in `build/desktop`. HDZero's checks and the sim's HDZero half need kepyur-hd's
+  recordings (`-DKEPYUR_HDZ_SPIKE=`, default `../kepyur-hd/spike`); without them they are left out.
 - `android/` — the app (Kotlin, plain Views). `web/` — the web version (`kepyur_web.cpp` + `site/`).
   `scripts/` — build and phone helpers.
 
@@ -47,7 +71,7 @@ git clone https://github.com/gilankpam/kepyur && cd kepyur
 git submodule update --init third_party/libusb third_party/wifi-sdr
 git -C third_party/wifi-sdr submodule update --init external/devourer
 nix-shell
-scripts/build-desktop.sh      # build/desktop/kp_replay, kp_live, kp_sim
+scripts/build-desktop.sh      # build/desktop/kp_replay, hdz_replay, kp_live, kp_sim
 scripts/build-android.sh      # android/app/build/outputs/apk/debug/app-debug.apk
 scripts/build-web.sh          # build/web/site; serve it with: node web/serve.mjs (http://localhost:8080)
 ```
@@ -62,6 +86,8 @@ scripts/phone.sh connect 192.168.1.23:41000       # the port on the Wireless deb
 scripts/phone.sh install
 scripts/phone.sh usbtest    # 60 s at 40 MS/s + 60 s at 20 MS/s, then scan/watch; logs -> logs/
 scripts/phone.sh run        # normal start
+scripts/phone.sh scan hdz   # while it runs: scan for analog | hdz | both
+scripts/phone.sh tune 5769 hdz   # watch a frequency as analog | hdz, found or not
 scripts/phone.sh logs NAME  # pull kepyur.log + logcat
 scripts/phone.sh record2    # while watching: record 5 s of both antennas into rec/ (see Two antennas)
 ```
@@ -73,7 +99,8 @@ build/desktop/kp_replay ../vtx-spike/rec/demo.cs16            # lock numbers
 build/desktop/kp_replay ../vtx-spike/rec/r4.cs16 --cnr 8      # with noise added (CNR in an 18 MHz channel)
 build/desktop/kp_replay ../vtx-spike/rec/r4.cs16 --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 720x480 -i -
 KP_SIM_FILE=../vtx-spike/rec/r4.cs16 build/desktop/kp_sim --scan   # scan -> watch without hardware
-build/desktop/kp_live --scan --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 720x480 -framerate 60 -fflags nobuffer -i -
+build/desktop/kp_live --scan analog --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 720x480 -framerate 60 -fflags nobuffer -i -
+build/desktop/kp_live --watch 5658 --kind hdz --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 960x720 -framerate 60 -fflags nobuffer -i -
 ```
 
 Measured on the spike's recordings (R4 NTSC VTX on the bench): 96.5 % of lines locked, no lock losses
@@ -154,6 +181,12 @@ are in the status (`"latency"`) and in the log's `status:` line:
 
 Not in it: the camera and VTX, the adapter and USB before a bank arrives (a bank is 0.2 ms long), the screen after
 the post (its compositor and refresh). `kp_sim` on this PC: 0.01 + 0.05 + 0.01 + 0.08 + 7.9 = 8.1 ms.
+
+HDZero is measured the same way, with its own stages: usb queue, resample, front end, equalize (each from the
+queue before it to the queue after), decode queue, decode, and `frame` in place of `field`: half a frame plus the
+15 symbols the equalizer waits for after a frame's last, 8.9 ms from the decoder's constants. `kp_sim` on this PC,
+one antenna: 0.0 + 0.1 + 0.0 + 0.1 + 0.0 + 1.3 + 8.9 = 10.3 ms. Not measured on a phone or a Quest yet. The
+status's `watch.latency_ms` is the total for whichever system is watched.
 
 ## Two antennas
 

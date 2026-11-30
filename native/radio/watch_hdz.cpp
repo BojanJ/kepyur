@@ -1,56 +1,34 @@
-#include "radio.h"
-
+// The HDZero half of the radio: its watch (resampler on the DSP thread, then the front-end, equalizer and decode
+// threads) and its scan step (the decoder's lock test on a channel). Copied from kepyur-hd's radio.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
-#include <ctime>
-#include <sstream>
-#include <stdexcept>
 
 #include "blocks.h"
 #include "cores.h"
 #include "log.h"
+#include "radio.h"
 #include "receiver.h"
-#include "stream88xx.h"
 #include "stream_cu.h"
-
-#include <sys/resource.h>
-#include <unistd.h>
+#include "tables.h"
 
 namespace kp {
 
-int64_t now_ms() {
-  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
-      .count();
-}
-
 namespace {
-double thread_cpu_s() {  // cpu time this thread has had: against the wall clock it tells a slow path from not running
-  timespec ts;
-  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
-  return ts.tv_sec + ts.tv_nsec * 1e-9;
-}
-constexpr double kFs = 40e6;
-constexpr int kRate = 1;              // rate_sel: 40 MS/s (HDZero occupies 23.4 MHz)
 constexpr double kScanCapture = 0.03; // s of IQ per scan step: the decoder's lock-on reads ~10 ms, then tracks
-constexpr int kSettleBanks = 40;      // ~8 ms after a retune
 constexpr int kGainBanks = 488;       // the gain controller's stretch: 100 ms
-
-// Raise this thread's priority (the USB stream thread must never miss a chip deadline; the DSP thread
-// must keep up). Best effort: logs what the OS allowed.
-// The USB stream thread goes above the others (kUsbNice): the chip gives up on a bank the host has not taken within
-// ~10 ms (256 transfers posted), while every queue after it holds 50 ms. With two antennas on a Quest the threads
-// here wait a fifth of their time for a core, and at equal priority the stream restarted 3-4 times a minute.
-constexpr int kUsbNice = -19;
-void boost_thread(const char *what, int nice = -10) {
-  const int tid = static_cast<int>(gettid());
-  const int rc = setpriority(PRIO_PROCESS, tid, nice);
-  KP_LOGI("radio: %s thread %d nice %d: %s", what, tid, nice, rc == 0 ? "ok" : "refused");
+constexpr int kAvgCycles = 8;         // scattered-pilot cycles the front end's channel estimate averages
+// Latency's fixed part, ms: the picture's mean age when the equalizer completes its frame. Half a frame, and the
+// symbols it waits for after a frame's last before that one is equalized (FrontEnd: look_ = half the channel
+// window - 1), at 27 MS/s.
+constexpr double kFrameAgeMs = (hdz::FRAME / 2.0 + (4 * kAvgCycles / 2 - 1)) * hdz::T / 27e6 * 1e3;
+float ms_between(Radio::Clock::time_point a, Radio::Clock::time_point b) {
+  return std::chrono::duration<float, std::milli>(b - a).count();
 }
 
 // One bank of LA words -> int16 I, Q as wsdr_probe writes .cs16 (the LA value x 16): what the decoder was checked on.
-void unpack(const std::vector<uint8_t> &data, std::vector<int16_t> &out) {
+void unpack16(const std::vector<uint8_t> &data, std::vector<int16_t> &out) {
   const size_t ns = data.size() / 8;
   out.resize(2 * ns);
   const uint8_t *p = data.data();
@@ -63,7 +41,7 @@ void unpack(const std::vector<uint8_t> &data, std::vector<int16_t> &out) {
 }
 
 // The same with path B beside it: the 8812BU's word carries both antennas (wifi-sdr stream_cu.h).
-void unpack2(const std::vector<uint8_t> &data, std::vector<int16_t> &a, std::vector<int16_t> &b) {
+void unpack16b(const std::vector<uint8_t> &data, std::vector<int16_t> &a, std::vector<int16_t> &b) {
   const size_t ns = data.size() / 8;
   a.resize(2 * ns), b.resize(2 * ns);
   const uint8_t *p = data.data();
@@ -78,109 +56,20 @@ void unpack2(const std::vector<uint8_t> &data, std::vector<int16_t> &a, std::vec
 }
 }  // namespace
 
-Radio::Radio(FrameSink frames)
-    : _frames(std::move(frames)), _on_cells([this](const uint8_t *c, size_t n) { on_cells(c, n); }) {}
-
-Radio::~Radio() { close(); }
-
-bool Radio::is_open() const {
-  std::lock_guard<std::mutex> l(_m);
-  return _open;
-}
-
-bool Radio::superspeed() const {
-  std::lock_guard<std::mutex> l(_m);
-  return _superspeed;
-}
-
-void Radio::open(int fd) {
-  close();
-  auto log = std::make_shared<Logger>();
-  auto rx = std::make_unique<wsdr::Receiver>(log);
-  wsdr::RxSettings s;
-  s.freq = kRaceband[0].second;
-  s.rate_sel = kRate;
-  s.wide = true;
-  // 31 ms of queued USB reads at 40 MS/s: on a loaded Quest 3S the stream thread is away > 8 ms a few times a
-  // minute and the default 256 (10 ms) then missed the chip's deadline (2026-11-24)
-  s.depth = 768;
-  {
-    std::lock_guard<std::mutex> l(_m);
-    s.agc = _gain_db < 0;
-    s.gain_db = _gain_db >= kGainAuto ? kGainStart : std::max(_gain_db, 0.0);
-  }
-  KP_LOGI("radio: opening adapter (%s)", fd >= 0 ? "Android fd" : "bus scan");
-  rx->open(wsdr::kPid8812bu, s, -1, {}, fd);
-  const auto caps = rx->caps();
-  KP_LOGI("radio: %s, USB %s, fastest continuous rate %.1f MS/s", caps.chip.c_str(), caps.superspeed ? "3" : "2",
-          wsdr::Receiver::rate_of(caps.min_rate_sel) / 1e6);
-  if (!caps.superspeed) {
-    // 40 MS/s does not stream on USB 2; open at a rate it can, so the stream still comes up for diagnostics
-    s.rate_sel = caps.min_rate_sel;
-    rx->set(s);
-  }
-  {
-    std::lock_guard<std::mutex> l(_m);
-    _superspeed = caps.superspeed;
-    _gain_max = caps.gain_max;
-    _paths = caps.paths;
-    _chip = caps.chip;
-    _open = true;
-    _mode = Mode::Idle;
-    _mode_epoch++;
-    _req_hz = s.freq;
-  }
-  _fd = fd;
-  _reopens = 0;
-  _banks = 0;
-  _dropped = 0;
-  _ddropped = 0;
+void Radio::start_hdz() {
   _fdropped = 0;
   _edropped = 0;
-  _stop = false;
-  _rx = std::move(rx);
-  _b_quit = false;
+  {
+    std::lock_guard<std::mutex> l(_bm);
+    _b_quit = false;
+  }
   _dsp_b = std::thread([this] { resample_b_loop(); });
-  _dsp = std::thread([this] { dsp_loop(); });
   _frontend = std::thread([this] { frontend_loop(); });
   _equalizer = std::thread([this] { equalize_loop(); });
-  _decoder = std::thread([this] { decode_loop(); });
-  start_stream();
+  _hdecoder = std::thread([this] { decode_hdz_loop(); });
 }
 
-void Radio::start_stream() {
-  _rx->start([this](const uint8_t *b, size_t n, const wsdr::BankMeta &m) {
-    on_bank(b, n, m.seq, m.gen, m.fs, m.centre_hz, m.shift_hz);
-  });
-}
-
-// On some USB 3 hosts (a Quest 3S; wifi-sdr FINDINGS, the C2H wedge) the chip's send path jams and no stream
-// restart gets a packet out of it again: only a fresh bring-up does (about 1.6 s on the Quest).
-bool Radio::reopen() {
-  std::lock_guard<std::mutex> l(_rxm);
-  if (_stop) return false;
-  const auto t0 = now_ms();
-  try {
-    _rx->open(wsdr::kPid8812bu, _rx->settings(), -1, {}, _fd);
-    start_stream();
-  } catch (const std::exception &e) {
-    KP_LOGE("radio: reopen failed: %s", e.what());
-    return false;
-  }
-  _reopens++;
-  KP_LOGI("radio: adapter reopened in %lld ms", (long long)(now_ms() - t0));
-  return true;
-}
-
-void Radio::close() {
-  _stop = true;
-  _qcv.notify_all();
-  _bcv.notify_all();
-  if (_rx) {
-    std::lock_guard<std::mutex> l(_rxm);
-    _rx->stop();
-  }
-  if (_dsp.joinable()) _dsp.join();
+void Radio::stop_hdz() {
   {
     std::lock_guard<std::mutex> l(_bm);
     _b_quit = true;
@@ -199,277 +88,63 @@ void Radio::close() {
     std::lock_guard<std::mutex> l(_eqm);
     _eq.clear();
   }
-  _dqcv.notify_all();
-  if (_decoder.joinable()) _decoder.join();
+  _hdqcv.notify_all();
+  if (_hdecoder.joinable()) _hdecoder.join();
   {
-    std::lock_guard<std::mutex> l(_dqm);
-    _dq.clear();
+    std::lock_guard<std::mutex> l(_hdqm);
+    _hdq.clear();
   }
   _rs.reset();
+  std::lock_guard<std::mutex> l(_bm);
+  _bq.clear();
+}
+
+// A mode change: what is on its way through the pipeline is of the watch before.
+void Radio::reset_hdz() {
+  _rs.reset();
+  _lv_power = _lv_power_b = 0;
+  _lv_banks = 0;
+  {
+    std::scoped_lock l(_bm, _fqm);
+    for (auto &f : _bq) _bpool.push_back(std::move(f.iq_b)), recycle(f);
+    _bq.clear();
+    for (auto &f : _fq) recycle(f);
+    _fq.clear();
+  }
+  {
+    std::lock_guard<std::mutex> l(_eqm);
+    for (auto &e : _eq) _epool.push_back(std::move(e.syms));
+    _eq.clear();
+  }
+  {
+    std::lock_guard<std::mutex> l(_hdqm);
+    for (auto &c : _hdq) _hdpool.push_back(std::move(c.cells));
+    _hdq.clear();
+  }
+}
+
+void Radio::begin_watch_hdz() {
+  std::lock_guard<std::mutex> l(_m);
+  _vstat = {};
+  _osd = {}, _osd_gen++;
+  for (auto &v : _hlat) v = 0;
+}
+
+void Radio::tick_hdz(double dt) {
+  double busy_b, cpu_b;
   {
     std::lock_guard<std::mutex> l(_bm);
-    _bq.clear();
-  }
-  for (FILE **f : {&_rec, &_rec_b})
-    if (*f) std::fclose(*f), *f = nullptr;
-  if (_rx) {
-    _rx->close();
-    _rx.reset();
-    KP_LOGI("radio: closed");
+    busy_b = _b_busy_s, cpu_b = _b_cpu_s;
+    _b_busy_s = 0;
   }
   std::lock_guard<std::mutex> l(_m);
-  _open = false;
-  _mode = Mode::Idle;
-  std::lock_guard<std::mutex> q(_qm);
-  _q.clear();
+  _load_b = busy_b / dt;
+  _cpu_b = (cpu_b - _cpu_b_t0) / dt;
+  _cpu_b_t0 = cpu_b;
 }
 
-// Receiver stream thread: copy only.
-void Radio::on_bank(const uint8_t *b, size_t n, uint64_t seq, uint32_t gen, double fs, double centre, double shift) {
-  thread_local bool boosted = false;
-  if (!boosted) {
-    boosted = true;
-    boost_thread("usb stream", kUsbNice);
-  }
-  // how long this thread went without a bank (they come every 0.2 ms): the chip's deadline is missed when it is
-  // away for longer than the posted transfers last (~10 ms). Counted from 2, 5 and 8 ms; a restart's own gap is not.
-  thread_local std::chrono::steady_clock::time_point last;
-  thread_local uint32_t last_gen = ~0u;
-  const auto t_now = std::chrono::steady_clock::now();
-  if (gen == last_gen) {
-    const double ms = std::chrono::duration<double, std::milli>(t_now - last).count();
-    if (ms >= 2) _usb_gaps[ms >= 8 ? 2 : ms >= 5 ? 1 : 0]++;
-  }
-  last = t_now, last_gen = gen;
-  std::vector<uint8_t> v;
-  {
-    std::lock_guard<std::mutex> l(_qm);
-    if (!_pool.empty()) {
-      v = std::move(_pool.back());
-      _pool.pop_back();
-    }
-  }
-  v.assign(b, b + n);
-  {
-    std::lock_guard<std::mutex> l(_qm);
-    if (_q.size() >= _qcap) {
-      _pool.push_back(std::move(_q.front().data));
-      _q.pop_front();
-      _dropped++;
-    }
-    _q.push_back(Bank{std::move(v), seq, gen, fs, centre, shift});
-  }
-  _banks++;
-  _qcv.notify_one();
-}
-
-void Radio::tune(double hz) {
-  wsdr::RxSettings s = _rx->settings();
-  s.freq = hz;
-  s.rate_sel = kRate;
-  s.wide = true;
-  {
-    std::lock_guard<std::mutex> l(_m);
-    s.agc = _gain_db < 0;
-    s.gain_db = _gain_db >= kGainAuto ? _agc.gain() : std::max(_gain_db, 0.0);
-    _gain_now = s.agc ? -1 : s.gain_db;
-  }
-  _rx->set(s);
-  std::lock_guard<std::mutex> l(_m);
-  _req_hz = hz;
-}
-
-void Radio::scan(double prefer_hz) {
-  std::lock_guard<std::mutex> l(_m);
-  _resume_hz = prefer_hz > 0 ? prefer_hz : _mode == Mode::Watch ? _watch_hz : 0;
-  _mode = Mode::Scan;
-  _mode_epoch++;
-}
-
-void Radio::watch(double hz) {
-  std::lock_guard<std::mutex> l(_m);
-  _watch_hz = hz;
-  _mode = Mode::Watch;
-  _mode_epoch++;
-}
-
-void Radio::idle() {
-  std::lock_guard<std::mutex> l(_m);
-  _mode = Mode::Idle;
-  _mode_epoch++;
-}
-
-void Radio::set_gain(double db) {
-  std::lock_guard<std::mutex> l(_m);
-  _gain_db = db;
-}
-
-void Radio::set_antennas(int n) {
-  std::lock_guard<std::mutex> l(_m);
-  _ants_req = n == 2 ? 2 : 1;
-}
-
-void Radio::record(double seconds, const std::string &prefix) {
-  std::lock_guard<std::mutex> l(_m);
-  _rec_req_s = seconds;
-  _rec_req_prefix = prefix;
-}
-
-std::vector<Channel> Radio::channels() {
-  std::lock_guard<std::mutex> l(_m);
-  return _channels;
-}
-
-void Radio::dsp_loop() {
-  boost_thread("dsp");
-  Bank b;
-  _load_t0_ms = now_ms();
-  double cpu_t0 = thread_cpu_s(), cpu_b_t0 = 0;
-  uint64_t faults = 0, fault_banks = ~0ull, reopen_banks = ~0ull;
-  int reopens_in_a_row = 0;
-  // every stream fault's reason, as it happens (after a run of failed restarts only the last one is left).
-  // True when this fault is a restart that failed: no bank since the fault before.
-  const auto note_faults = [&](const wsdr::RxStatus &rs) {
-    if (rs.restarts == faults) return false;
-    const bool failed = _banks == fault_banks;
-    faults = rs.restarts;
-    fault_banks = _banks;
-    KP_LOGW("radio: stream fault %llu: %s", (unsigned long long)faults, rs.last_fault.c_str());
-    return failed;
-  };
-  while (!_stop) {
-    bool idle;
-    {
-      std::unique_lock<std::mutex> l(_qm);
-      _qcv.wait_for(l, std::chrono::milliseconds(200), [&] { return !_q.empty() || _stop; });
-      idle = _q.empty();
-      if (!idle) {
-        b = std::move(_q.front());
-        _q.pop_front();
-      }
-    }
-    if (idle) {
-      if (_stop) break;
-      const wsdr::RxStatus rs = _rx->status();
-      if (!note_faults(rs) && rs.running) continue;
-      // a restart got nothing, or the receiver gave up: the jam above (or the adapter is gone, and reopen fails).
-      // A Quest 3S has spells where every reopened stream jams again for minutes: stopping there left a dead
-      // receiver until a replug, so it goes on for as long as the adapter opens, slower after three with no bank.
-      reopens_in_a_row = _banks == reopen_banks ? reopens_in_a_row + 1 : 1;
-      KP_LOGW("radio: stream jammed (%s): reopening the adapter", rs.last_fault.c_str());
-      if (reopens_in_a_row > 3) {
-        std::unique_lock<std::mutex> l(_qm);
-        _qcv.wait_for(l, std::chrono::seconds(std::min(reopens_in_a_row - 3, 5)), [&] { return _stop.load(); });
-        if (_stop) break;
-      }
-      if (!reopen()) {
-        KP_LOGE("radio: receiver stopped: %s", rs.last_fault.c_str());
-        break;
-      }
-      faults = 0, fault_banks = ~0ull, reopen_banks = _banks;
-      _rs_gen = ~0u;  // the watch takes the new stream as a restart
-      continue;
-    }
-    const auto t0 = std::chrono::steady_clock::now();
-    Mode mode;
-    uint64_t epoch;
-    {
-      std::lock_guard<std::mutex> l(_m);
-      mode = _mode;
-      epoch = _mode_epoch;
-    }
-    const bool fresh = epoch != _epoch_seen;
-    _epoch_seen = epoch;
-    if (fresh) {
-      // a mode change: set the radio up for it (a new watch builds a new resampler and front end)
-      _rs.reset();
-      _rs_gen = ~0u;
-      _agc = GainControl(kGainStart, _gain_max);
-      _lv_power = _lv_power_b = 0;
-      _lv_banks = 0;
-      {
-        std::scoped_lock l(_bm, _fqm);
-        for (auto &f : _bq) _bpool.push_back(std::move(f.iq_b)), recycle(f);
-        _bq.clear();
-        for (auto &f : _fq) recycle(f);
-        _fq.clear();
-      }
-      {
-        std::lock_guard<std::mutex> l(_eqm);
-        for (auto &e : _eq) _epool.push_back(std::move(e.syms));
-        _eq.clear();
-      }
-      {
-        std::lock_guard<std::mutex> l(_dqm);
-        for (auto &c : _dq) _dpool.push_back(std::move(c));
-        _dq.clear();
-      }
-      if (mode == Mode::Watch) {
-        double hz;
-        {
-          std::lock_guard<std::mutex> l(_m);
-          hz = _watch_hz;
-          _faults.clear();
-          _vstat = {};
-          _osd = {}, _osd_gen++;
-        }
-        KP_LOGI("radio: watch %.3f MHz", hz / 1e6);
-        tune(hz);
-      } else if (mode == Mode::Scan) {
-        _step = 0;
-        _cap.clear();
-        _found.clear();
-        _settle = -1;
-        KP_LOGI("radio: scan, %zu channels", kRaceband.size());
-        tune(kRaceband[0].second);
-      }
-    }
-    switch (mode) {
-    case Mode::Watch: handle_watch(b); break;
-    case Mode::Scan: handle_scan(b); break;
-    case Mode::Idle: break;
-    }
-    {
-      std::lock_guard<std::mutex> l(_qm);
-      if (_pool.size() < _qcap) _pool.push_back(std::move(b.data));
-    }
-    _busy_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    const int64_t t = now_ms();
-    if (t - _load_t0_ms >= 1000) {
-      note_faults(_rx->status());
-      double busy_b, cpu_b;
-      {
-        std::lock_guard<std::mutex> l(_bm);
-        busy_b = _b_busy_s, cpu_b = _b_cpu_s;
-        _b_busy_s = 0;
-      }
-      const double cpu = thread_cpu_s();
-      std::lock_guard<std::mutex> l(_m);
-      _load = _busy_s / ((t - _load_t0_ms) / 1000.0);
-      _load_b = busy_b / ((t - _load_t0_ms) / 1000.0);
-      _cpu = (cpu - cpu_t0) / ((t - _load_t0_ms) / 1000.0), _cpu_b = (cpu_b - cpu_b_t0) / ((t - _load_t0_ms) / 1000.0);
-      cpu_t0 = cpu, cpu_b_t0 = cpu_b;
-      _busy_s = 0;
-      _load_t0_ms = t;
-      if (++_status_ticks % 5 == 0 && _mode == Mode::Watch)
-        KP_LOGI("status: watch %.1f MHz, antennas %d, cpu resample %.0f%% resample b %.0f%% front end %.0f%% equalize %.0f%% decode %.0f%%, dropped "
-                "usb %llu front end %llu equalize %llu decode %llu, restarts %llu, reopens %llu, re-pins %llu, %s carrier %.0f Hz "
-                "clock %.1f ppm evm %.1f dB, frames %llu dropped %llu, fps %.0f, gain %.0f dB level %.0f (a %.0f b %.0f), cpu time: "
-                "resample %.0f%% b %.0f%% front end %.0f%% equalize %.0f%% decode %.0f%%, usb gaps 2/5/8 ms: %llu/%llu/%llu",
-                _watch_hz / 1e6, _ants.load(), _load * 100, _load_b * 100, _fload * 100, _eload * 100, _dload * 100,
-                (unsigned long long)_dropped.load(), (unsigned long long)_fdropped.load(),
-                (unsigned long long)_edropped.load(), (unsigned long long)_ddropped.load(),
-                (unsigned long long)(_rx ? _rx->status().restarts : 0), (unsigned long long)_reopens.load(),
-                (unsigned long long)_repins.load(),
-                _vstat.locked ? "locked" : "searching", _vstat.carrier_hz, _vstat.clock_ppm, _vstat.evm_db,
-                (unsigned long long)_vstat.frames, (unsigned long long)_vstat.dropped, _fps, _gain_now, _level_rms, _level_a, _level_b,
-                _cpu * 100, _cpu_b * 100, _fcpu * 100, _ecpu * 100, _dcpu * 100, (unsigned long long)_usb_gaps[0].load(),
-                (unsigned long long)_usb_gaps[1].load(), (unsigned long long)_usb_gaps[2].load());
-    }
-  }
-}
-
-void Radio::handle_watch(Bank &b) {
+void Radio::watch_hdz(Bank &b) {
+  const auto t_in = Clock::now();
   double req;
   {
     std::lock_guard<std::mutex> l(_m);
@@ -496,7 +171,7 @@ void Radio::handle_watch(Bank &b) {
     _lv_banks = 0;
     KP_LOGI("radio: watching, carrier at %+.3f MHz of the centre %.1f MHz, %s", b.shift_hz / 1e6, b.centre_hz / 1e6,
             two ? "two antennas" : "one antenna");
-  } else if (b.gen != _rs_gen) {
+  } else if (b.gen != _gen_seen) {
     // same settings: keep the front end; it re-locks onto the restarted stream within a frame
     std::string why;
     if (_rx) why = _rx->status().last_fault;
@@ -504,10 +179,16 @@ void Radio::handle_watch(Bank &b) {
     std::lock_guard<std::mutex> l(_m);
     _faults.add(now_ms());
   }
-  _rs_gen = b.gen;
-  if (_two) unpack2(b.data, _iq, _iq_b);
-  else unpack(b.data, _iq);
-  record_bank(b);
+  _gen_seen = b.gen;
+  if (_two) unpack16b(b.data, _hiq, _hiq_b);
+  else unpack16(b.data, _hiq);
+  // Debug recording: the watched IQ as .cs16 (int16 I, Q = LA value x 16), whole banks, each antenna as it came
+  // (hdz_replay REC.cs16 --b REC-b.cs16 lines B up itself).
+  if (const size_t ns = record_begin(b, _hiq.size() / 2, _two)) {
+    std::fwrite(_hiq.data(), 4, ns, _rec);
+    if (_rec_b) std::fwrite(_hiq_b.data(), 4, ns, _rec_b);
+    record_wrote(ns);
+  }
   gain_bank();
   std::vector<std::complex<float>> y;
   {
@@ -517,17 +198,17 @@ void Radio::handle_watch(Bank &b) {
       _fpool.pop_back();
     }
   }
-  const size_t pairs = _iq.size() / 2;
+  const size_t pairs = _hiq.size() / 2;
   y.resize(pairs * hdz::Resampler::UP / hdz::Resampler::DOWN + 2);
-  y.resize(_rs->process(_iq.data(), pairs, y.data()));
-  FBlock blk{std::move(y), {}, {}, _watch_id, _rs_shift};
+  y.resize(_rs->process(_hiq.data(), pairs, y.data()));
+  FBlock blk{std::move(y), {}, {}, _watch_id, _rs_shift, {b.t, t_in}};
   if (_two) {  // on to antenna B's resampler (resample_b_loop), which queues it for the front end
     {
       std::unique_lock<std::mutex> l(_bm);
       _bcv.wait(l, [&] { return _bq.size() < kBQueue || _stop; });
-      blk.iq_b = std::move(_iq_b);
+      blk.iq_b = std::move(_hiq_b);
       if (!_bpool.empty()) {
-        _iq_b = std::move(_bpool.back());
+        _hiq_b = std::move(_bpool.back());
         _bpool.pop_back();
       }
       _bq.push_back(std::move(blk));
@@ -546,6 +227,7 @@ void Radio::queue_block(FBlock &blk) {
       _fq.pop_front();
       _fdropped++;
     }
+    blk.ts[2] = Clock::now();
     _fq.push_back(std::move(blk));
   }
   _fqcv.notify_one();
@@ -573,7 +255,7 @@ void Radio::resample_b_loop() {
     _bq.pop_front();
     l.unlock();
     _bcv.notify_all();  // room for the DSP thread
-    const auto t0 = std::chrono::steady_clock::now();
+    const auto t0 = Clock::now();
     if (!rs || blk.watch != watch) {
       rs = std::make_unique<hdz::Resampler>(blk.shift);
       rs->remove_dc();
@@ -594,7 +276,7 @@ void Radio::resample_b_loop() {
     blk.y_b.resize(blk.y.size());  // (the same count by construction; the front end reads this many of both)
     std::vector<int16_t> iq_b = std::move(blk.iq_b);
     queue_block(blk);
-    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const double s = std::chrono::duration<double>(Clock::now() - t0).count();
     const double cpu = thread_cpu_s();
     l.lock();
     _bpool.push_back(std::move(iq_b));
@@ -604,18 +286,18 @@ void Radio::resample_b_loop() {
 
 void Radio::gain_bank() {
   // shortcut: every 16th sample and no DC removal (the chip's DC is ~2.4 of 2048, far under kLow)
-  for (size_t i = 0; i + 1 < _iq.size(); i += 32) {
-    const double a = _iq[i] / 16.0, q = _iq[i + 1] / 16.0;
+  for (size_t i = 0; i + 1 < _hiq.size(); i += 32) {
+    const double a = _hiq[i] / 16.0, q = _hiq[i + 1] / 16.0;
     _lv_power += a * a + q * q;
   }
   if (_two)
-    for (size_t i = 0; i + 1 < _iq_b.size(); i += 32) {
-      const double a = _iq_b[i] / 16.0, q = _iq_b[i + 1] / 16.0;
+    for (size_t i = 0; i + 1 < _hiq_b.size(); i += 32) {
+      const double a = _hiq_b[i] / 16.0, q = _hiq_b[i + 1] / 16.0;
       _lv_power_b += a * a + q * q;
     }
   if (++_lv_banks < kGainBanks) return;
   // two antennas share the gain: it follows the stronger one, or that one would be pushed into overload
-  const double n = kGainBanks * (_iq.size() / 32), rms_a = std::sqrt(_lv_power / n), rms_b = std::sqrt(_lv_power_b / n);
+  const double n = kGainBanks * (_hiq.size() / 32), rms_a = std::sqrt(_lv_power / n), rms_b = std::sqrt(_lv_power_b / n);
   const double rms = std::max(rms_a, rms_b);
   _lv_power = _lv_power_b = 0;
   _lv_banks = 0;
@@ -639,7 +321,7 @@ void Radio::gain_bank() {
 
 void Radio::frontend_loop() {
   boost_thread("front end");
-  // One core faster than the rest (a phone's X925, the only one with margin for the front end: native/README.md):
+  // One core faster than the rest (a phone's X925, the only one with margin for the front end: dsp/hdz/README.md):
   // the front end stays on it. Cores alike (a Quest 3S): the scheduler's choice. Pinned to one of four there, the
   // thread stood still for milliseconds whenever that core was given to something else.
   bool alone = false;
@@ -649,7 +331,7 @@ void Radio::frontend_loop() {
   uint64_t watch = 0;
   double busy = 0;
   int64_t t0 = now_ms(), t_pin = t0;
-  auto t_prev = std::chrono::steady_clock::now();  // the block before: when it was taken, the cpu time then
+  auto t_prev = Clock::now();  // the block before: when it was taken, the cpu time then
   double cpu_prev = thread_cpu_s(), cpu_t0 = cpu_prev;
   bool deep = false;  // the queue is half full and that was logged
   while (!_stop) {
@@ -672,7 +354,7 @@ void Radio::frontend_loop() {
       _vstat = {};
     }
     if (have) {
-      const auto ta = std::chrono::steady_clock::now();
+      const auto ta = Clock::now();
       // A stall, for reading after a flight: a block 20 ms after the one before (they come every 0.2 ms), or the queue
       // half full. Long with the cpu = a slow path here; long without = this thread did not run (queue deep) or no
       // samples came (queue empty); deep without a long block = every block slow (see the load).
@@ -687,7 +369,7 @@ void Radio::frontend_loop() {
       t_prev = ta;
       cpu_prev = cpu;
       if (!fe || blk.watch != watch) {
-        fe = std::make_shared<hdz::FrontEnd>(blk.shift, 8, blk.y_b.empty() ? 1 : 2);
+        fe = std::make_shared<hdz::FrontEnd>(blk.shift, kAvgCycles, blk.y_b.empty() ? 1 : 2);
         watch = blk.watch;
       }
       std::vector<hdz::EqIn> syms;
@@ -700,7 +382,7 @@ void Radio::frontend_loop() {
       }
       syms.clear();
       fe->push_sync(blk.y.data(), blk.y.size(), syms, blk.y_b.empty() ? nullptr : blk.y_b.data());
-      busy += std::chrono::duration<double>(std::chrono::steady_clock::now() - ta).count();
+      busy += std::chrono::duration<double>(Clock::now() - ta).count();
       {
         std::lock_guard<std::mutex> l(_eqm);
         if (syms.empty()) {
@@ -712,7 +394,8 @@ void Radio::frontend_loop() {
             _edropped++;
             _eq.front().gap = true;  // the batch after the drop
           }
-          _eq.push_back(EBatch{fe, std::move(syms), false});
+          blk.ts[3] = Clock::now();
+          _eq.push_back(EBatch{fe, std::move(syms), false, blk.ts});
         }
       }
       _eqcv.notify_one();
@@ -762,16 +445,17 @@ void Radio::equalize_loop() {
       }
     }
     if (b.fe) {
-      const auto ta = std::chrono::steady_clock::now();
+      const auto ta = Clock::now();
       if (b.gap) b.fe->equalize_gap();  // symbols are missing: as an unlock, the frame in progress is dropped and the next start awaited
       done.clear();
+      _eq_ts = b.ts;
       b.fe->equalize(std::move(b.syms), _on_cells, done);  // (it keeps the batch a few rounds: hdz::EqIn)
       if (const hdz::Osd &o = b.fe->osd(); o.packets != link_packets || b.fe.get() != link_fe) {
         std::lock_guard<std::mutex> l(_m);
         if (o.serial != _osd.serial || b.fe.get() != link_fe) _osd_gen++;
         _osd = o, link_packets = o.packets, link_fe = b.fe.get();
       }
-      busy += std::chrono::duration<double>(std::chrono::steady_clock::now() - ta).count();
+      busy += std::chrono::duration<double>(Clock::now() - ta).count();
       b.fe.reset();
       std::lock_guard<std::mutex> l(_eqm);
       for (auto &v : done)
@@ -793,26 +477,28 @@ void Radio::equalize_loop() {
 void Radio::on_cells(const uint8_t *cells, size_t n) {
   std::vector<uint8_t> v;
   {
-    std::lock_guard<std::mutex> l(_dqm);
-    if (!_dpool.empty()) {
-      v = std::move(_dpool.back());
-      _dpool.pop_back();
+    std::lock_guard<std::mutex> l(_hdqm);
+    if (!_hdpool.empty()) {
+      v = std::move(_hdpool.back());
+      _hdpool.pop_back();
     }
   }
   v.assign(cells, cells + n);
   {
-    std::lock_guard<std::mutex> l(_dqm);
-    if (_dq.size() >= kDecodeQueue) {  // the decoder is behind: drop the oldest frame, never wait
-      _dpool.push_back(std::move(_dq.front()));
-      _dq.pop_front();
+    std::lock_guard<std::mutex> l(_hdqm);
+    if (_hdq.size() >= kDecodeQueue) {  // the decoder is behind: drop the oldest frame, never wait
+      _hdpool.push_back(std::move(_hdq.front().cells));
+      _hdq.pop_front();
       _ddropped++;
     }
-    _dq.push_back(std::move(v));
+    Stamps ts = _eq_ts;  // of the batch whose symbols completed this frame
+    ts[4] = Clock::now();
+    _hdq.push_back(HFrame{std::move(v), ts});
   }
-  _dqcv.notify_one();
+  _hdqcv.notify_one();
 }
 
-void Radio::decode_loop() {
+void Radio::decode_hdz_loop() {
   boost_thread("decode");
   std::vector<uint8_t> rgbx(size_t(hdz::W) * hdz::H * 4);
   // Two threads decode each frame: this one and a helper each take the next picture row not yet taken, so the
@@ -843,20 +529,23 @@ void Radio::decode_loop() {
   });
   double busy = 0, cpu_t0 = thread_cpu_s();
   int64_t t0 = now_ms();
-  _fps_t0_ms = t0;
-  _decoded_at_last = _decoded;
+  uint64_t decoded_at_last = _decoded;
+  double lat_sum[6] = {};  // this second's frames: usb_q, resample, front_end, equalize, decode_q, decode
+  int lat_n = 0;
   while (!_stop) {
     std::vector<uint8_t> cells;
+    Stamps ts;
     {
-      std::unique_lock<std::mutex> l(_dqm);
-      _dqcv.wait_for(l, std::chrono::milliseconds(200), [&] { return !_dq.empty() || _stop; });
-      if (!_dq.empty()) {
-        cells = std::move(_dq.front());
-        _dq.pop_front();
+      std::unique_lock<std::mutex> l(_hdqm);
+      _hdqcv.wait_for(l, std::chrono::milliseconds(200), [&] { return !_hdq.empty() || _stop; });
+      if (!_hdq.empty()) {
+        cells = std::move(_hdq.front().cells);
+        ts = _hdq.front().ts;
+        _hdq.pop_front();
       }
     }
     if (!cells.empty()) {
-      const auto ta = std::chrono::steady_clock::now();
+      const auto ta = Clock::now();
       next_row = 0;
       {
         std::lock_guard<std::mutex> l(hm);
@@ -869,21 +558,29 @@ void Radio::decode_loop() {
         job = nullptr;  // if the helper never woke, this thread did every row
         hcv.wait(l, [&] { return !helping; });
       }
-      _frames(rgbx.data());
+      if (_live == static_cast<int>(Kind::Hdz)) _frames(Frame{rgbx.data(), hdz::W, hdz::H, nullptr});
       _decoded++;
-      busy += std::chrono::duration<double>(std::chrono::steady_clock::now() - ta).count();
-      std::lock_guard<std::mutex> l(_dqm);
-      if (_dpool.size() < 2 * kDecodeQueue) _dpool.push_back(std::move(cells));
+      const auto tb = Clock::now();
+      for (int i = 0; i < 4; i++) lat_sum[i] += ms_between(ts[i], ts[i + 1]);
+      lat_sum[4] += ms_between(ts[4], ta);
+      lat_sum[5] += ms_between(ta, tb);
+      lat_n++;
+      busy += std::chrono::duration<double>(tb - ta).count();
+      std::lock_guard<std::mutex> l(_hdqm);
+      if (_hdpool.size() < 2 * kDecodeQueue) _hdpool.push_back(std::move(cells));
     }
     const int64_t t = now_ms();
     if (t - t0 >= 1000) {
       const uint64_t d = _decoded;
       std::lock_guard<std::mutex> l(_m);
-      _fps = static_cast<float>((d - _decoded_at_last) * 1000.0 / (t - t0));
-      _decoded_at_last = d;
+      _hfps = static_cast<float>((d - decoded_at_last) * 1000.0 / (t - t0));
+      decoded_at_last = d;
+      for (int i = 0; i < 6; i++) _hlat[i] = lat_n ? static_cast<float>(lat_sum[i] / lat_n) : 0, lat_sum[i] = 0;
+      _hlat[6] = lat_n ? static_cast<float>(kFrameAgeMs) : 0;
+      lat_n = 0;
       const double cpu = thread_cpu_s();
-      _dload = busy / ((t - t0) / 1000.0);
-      _dcpu = (cpu - cpu_t0) / ((t - t0) / 1000.0);
+      _hdload = busy / ((t - t0) / 1000.0);
+      _hdcpu = (cpu - cpu_t0) / ((t - t0) / 1000.0);
       cpu_t0 = cpu;
       busy = 0;
       t0 = t;
@@ -897,119 +594,48 @@ void Radio::decode_loop() {
   helper.join();
 }
 
-// Debug recording: the watched IQ as .cs16 (int16 I, Q = LA value x 16), whole banks. With two antennas B goes to
-// PREFIX-b.cs16 as it comes off the adapter (hdz_replay REC.cs16 --b REC-b.cs16 lines it up itself).
-void Radio::record_bank(const Bank &b) {
-  if (!_rec) {
-    double secs;
-    std::string prefix;
-    {
-      std::lock_guard<std::mutex> l(_m);
-      secs = _rec_req_s;
-      prefix = _rec_req_prefix;
-      _rec_req_s = 0;
-    }
-    if (secs <= 0) return;
-    _rec = std::fopen((prefix + ".cs16").c_str(), "wb");
-    if (!_rec) {
-      KP_LOGE("record: cannot open %s.cs16", prefix.c_str());
-      return;
-    }
-    std::setvbuf(_rec, nullptr, _IOFBF, 1 << 20);
-    if (_two && !(_rec_b = std::fopen((prefix + "-b.cs16").c_str(), "wb"))) {
-      KP_LOGE("record: cannot open %s-b.cs16", prefix.c_str());
-      std::fclose(_rec);
-      _rec = nullptr;
-      return;
-    }
-    if (_rec_b) std::setvbuf(_rec_b, nullptr, _IOFBF, 1 << 20);
-    _rec_prefix = prefix;
-    _rec_left = static_cast<uint64_t>(secs * b.fs);
-    _rec_samples = 0;
-    _rec_fs = b.fs;
-    _rec_centre = b.centre_hz;
-    _rec_shift = b.shift_hz;
-    KP_LOGI("record: %.1f s at %.0f MS/s -> %s.cs16", secs, b.fs / 1e6, prefix.c_str());
-  }
-  const size_t ns = std::min<uint64_t>(_iq.size() / 2, _rec_left);
-  std::fwrite(_iq.data(), 4, ns, _rec);
-  if (_rec_b) std::fwrite(_iq_b.data(), 4, ns, _rec_b);
-  _rec_left -= ns;
-  _rec_samples += ns;
-  if (_rec_left == 0) {
-    std::fclose(_rec);
-    _rec = nullptr;
-    const int ants = _rec_b ? 2 : 1;
-    if (_rec_b) std::fclose(_rec_b), _rec_b = nullptr;
-    if (FILE *j = std::fopen((_rec_prefix + ".json").c_str(), "w")) {
-      std::fprintf(j, "{\"format\":\"cs16\",\"sample_rate\":%.0f,\"centre_hz\":%.0f,\"shift_hz\":%.0f,\"samples\":%llu,"
-                   "\"antennas\":%d,\"source\":\"kepyur-hd watch\"}\n", _rec_fs, _rec_centre, _rec_shift,
-                   (unsigned long long)_rec_samples, ants);
-      std::fclose(j);
-    }
-    KP_LOGI("record: done, %llu samples -> %s.cs16", (unsigned long long)_rec_samples, _rec_prefix.c_str());
-  }
-}
-
-void Radio::handle_scan(Bank &b) {
-  if (_step >= kRaceband.size()) return;
-  const double req = kRaceband[_step].second;
+void Radio::scan_hdz(Bank &b) {
+  const double req = _plan[_step].hz;
   if (std::fabs(b.centre_hz + b.shift_hz - req) > 1e3 || b.fs != kFs) return;
   if (_settle < 0) {
     _settle = kSettleBanks;
-    _cap.clear();
+    _hcap.clear();
   }
   if (_settle > 0) {
     _settle--;
     _cap_last_seq = b.seq;
     return;
   }
-  if (!_cap.empty() && b.seq != _cap_last_seq + 1) _cap.clear();  // a gap: start the capture over
+  if (!_hcap.empty() && b.seq != _cap_last_seq + 1) _hcap.clear();  // a gap: start the capture over
   _cap_last_seq = b.seq;
   _cap_centre = b.centre_hz;
   _cap_shift = b.shift_hz;
   const size_t need = 2 * static_cast<size_t>(kScanCapture * kFs);
-  unpack(b.data, _iq);
-  _cap.insert(_cap.end(), _iq.begin(), _iq.begin() + std::min(_iq.size(), need - _cap.size()));
-  if (_cap.size() >= need) scan_step_done();
+  unpack16(b.data, _hiq);
+  _hcap.insert(_hcap.end(), _hiq.begin(), _hiq.begin() + std::min(_hiq.size(), need - _hcap.size()));
+  if (_hcap.size() >= need) scan_hdz_done();
 }
 
-void Radio::scan_step_done() {
-  const auto &ch = kRaceband[_step];
-  // start the next retune now; the chip settles while this step is analysed
-  _step++;
-  if (_step < kRaceband.size()) {
-    tune(kRaceband[_step].second);
-    _settle = -1;
-  }
+void Radio::scan_hdz_done() {
+  const ScanStep ch = scan_next();
   hdz::FrontEnd fe(_cap_shift);
-  fe.push(_cap.data(), _cap.size() / 2, [](const uint8_t *, size_t) {});
+  fe.push(_hcap.data(), _hcap.size() / 2, [](const uint8_t *, size_t) {});
   const hdz::Status st = fe.status();
-  KP_LOGI("scan: %s %.0f MHz centre %.1f -> %s evm %.1f dB", ch.first, ch.second / 1e6, _cap_centre / 1e6,
+  KP_LOGI("scan: %s %.0f MHz centre %.1f -> %s evm %.1f dB", ch.name, ch.hz / 1e6, _cap_centre / 1e6,
           st.locked ? "HDZERO" : "no lock", st.evm_db);
-  if (st.locked) _found.push_back(Channel{ch.first, ch.second, static_cast<float>(st.evm_db), now_ms()});
-  _cap.clear();
-  if (_step < kRaceband.size()) return;
-  std::lock_guard<std::mutex> l(_m);
-  const double next = finish_scan(_channels, _found, _resume_hz, now_ms());
-  KP_LOGI("scan: done, %zu found now, %zu listed%s", _found.size(), _channels.size(), next > 0 ? ", watching" : "");
-  if (next > 0) {
-    _watch_hz = next;
-    _mode = Mode::Watch;
-  } else {
-    _mode = Mode::Idle;
+  _hcap.clear();
+  std::vector<Pilot> found;
+  if (st.locked) {
+    Pilot pl;
+    pl.kind = Kind::Hdz;
+    pl.hz = ch.hz;
+    pl.name = ch.name;
+    pl.std_name = "HDZero";
+    pl.evm_db = static_cast<float>(st.evm_db);
+    pl.seen_ms = now_ms();
+    found.push_back(pl);
   }
-  _mode_epoch++;
-}
-
-static std::string jstr(const std::string &s) {
-  std::string o = "\"";
-  for (char c : s) {
-    if (c == '"' || c == '\\') o += '\\';
-    if (static_cast<unsigned char>(c) < 0x20) continue;
-    o += c;
-  }
-  return o + "\"";
+  scan_found(found);
 }
 
 uint32_t Radio::osd(hdz::Osd &out) {
@@ -1018,43 +644,56 @@ uint32_t Radio::osd(hdz::Osd &out) {
   return _osd_gen;
 }
 
-std::string Radio::status_json() {
-  std::ostringstream o;
-  wsdr::RxStatus rs;
-  if (_rx) rs = _rx->status();
-  const int64_t t = now_ms();
-  std::lock_guard<std::mutex> l(_m);
-  static const char *modes[] = {"idle", "scan", "watch"};
-  o << "{\"open\":" << (_open ? "true" : "false") << ",\"usb3\":" << (_superspeed ? "true" : "false")
-    << ",\"chip\":" << jstr(_chip) << ",\"rx_state\":" << jstr(wsdr::rx_state_name(rs.state))
-    << ",\"rx_error\":" << jstr(rs.error) << ",\"last_fault\":" << jstr(rs.last_fault)
-    << ",\"mode\":\"" << modes[static_cast<int>(_mode)] << "\",\"freq_hz\":" << _req_hz
-    << ",\"watch_hz\":" << _watch_hz << ",\"fs\":" << rs.fs << ",\"banks\":" << _banks.load()
-    << ",\"dropped\":" << _dropped.load() << ",\"fe_dropped\":" << _fdropped.load() << ",\"eq_dropped\":" << _edropped.load() << ",\"repins\":" << _repins.load()
-    << ",\"decode_dropped\":" << _ddropped.load()
-    << ",\"restarts\":" << rs.restarts << ",\"reopens\":" << _reopens.load() << ",\"usb_unstable\":" << (_faults.unstable(t) ? "true" : "false")
-    << ",\"antennas\":" << _ants.load() << ",\"resample_b\":" << _load_b << ",\"level_a\":" << _level_a << ",\"level_b\":" << _level_b
-    << ",\"dsp_load\":" << _load << ",\"fe_load\":" << _fload << ",\"eq_load\":" << _eload << ",\"decode_load\":" << _dload
-    << ",\"gain_db\":" << _gain_now << ",\"gain_auto\":" << (_gain_db >= kGainAuto ? "true" : "false")
+void Radio::log_status_hdz() {
+  KP_LOGI("status: watch %.1f MHz, antennas %d, cpu resample %.0f%% resample b %.0f%% front end %.0f%% equalize %.0f%% decode %.0f%%, dropped "
+          "usb %llu front end %llu equalize %llu decode %llu, restarts %llu, reopens %llu, re-pins %llu, %s carrier %.0f Hz "
+          "clock %.1f ppm evm %.1f dB, frames %llu dropped %llu, fps %.0f, gain %.0f dB level %.0f (a %.0f b %.0f), cpu time: "
+          "resample %.0f%% b %.0f%% front end %.0f%% equalize %.0f%% decode %.0f%%, usb gaps 2/5/8 ms: %llu/%llu/%llu, "
+          "latency usb queue %.1f resample %.1f front end %.1f equalize %.1f decode queue %.1f decode %.1f frame %.1f "
+          "display %.1f = %.1f ms",
+          _watch_hz / 1e6, _ants.load(), _load * 100, _load_b * 100, _fload * 100, _eload * 100, _hdload * 100,
+          (unsigned long long)_dropped.load(), (unsigned long long)_fdropped.load(),
+          (unsigned long long)_edropped.load(), (unsigned long long)_ddropped.load(),
+          (unsigned long long)(_rx ? _rx->status().restarts : 0), (unsigned long long)_reopens.load(),
+          (unsigned long long)_repins.load(),
+          _vstat.locked ? "locked" : "searching", _vstat.carrier_hz, _vstat.clock_ppm, _vstat.evm_db,
+          (unsigned long long)_vstat.frames, (unsigned long long)_vstat.dropped, _hfps, _gain_now, _level_rms, _level_a, _level_b,
+          _cpu * 100, _cpu_b * 100, _fcpu * 100, _ecpu * 100, _hdcpu * 100, (unsigned long long)_usb_gaps[0].load(),
+          (unsigned long long)_usb_gaps[1].load(), (unsigned long long)_usb_gaps[2].load(), _hlat[0], _hlat[1], _hlat[2],
+          _hlat[3], _hlat[4], _hlat[5], _hlat[6], _display_ms.load(), now_hdz().latency_ms);
+}
+
+Radio::WatchNow Radio::now_hdz() {
+  WatchNow w;
+  w.locked = _vstat.locked;
+  w.fps = _hfps;
+  w.bars = w.locked ? evm_bars(static_cast<float>(_vstat.evm_db)) : 0;
+  w.load = std::max({_load, _load_b, _fload, _eload, _hdload});
+  w.latency_ms = 0;
+  if (_hlat[6] > 0) {
+    for (float v : _hlat) w.latency_ms += v;
+    w.latency_ms += _display_ms;
+  }
+  return w;
+}
+
+void Radio::status_hdz(std::ostream &o) {
+  o << ",\"fe_dropped\":" << _fdropped.load() << ",\"eq_dropped\":" << _edropped.load() << ",\"repins\":" << _repins.load()
+    << ",\"resample_b\":" << _load_b << ",\"level_a\":" << _level_a << ",\"level_b\":" << _level_b
+    << ",\"fe_load\":" << _fload << ",\"eq_load\":" << _eload << ",\"decode_load\":" << _hdload
     << ",\"level\":" << _level_rms;
-  if (_mode == Mode::Scan) o << ",\"scan_step\":" << _step << ",\"scan_steps\":" << kRaceband.size();
+  if (_mode == Mode::Watch && _hlat[6] > 0)
+    o << ",\"latency\":{\"usb_q\":" << _hlat[0] << ",\"resample\":" << _hlat[1] << ",\"front_end\":" << _hlat[2]
+      << ",\"equalize\":" << _hlat[3] << ",\"decode_q\":" << _hlat[4] << ",\"decode\":" << _hlat[5]
+      << ",\"frame\":" << _hlat[6] << ",\"display\":" << _display_ms.load() << ",\"total\":" << now_hdz().latency_ms << "}";
   o << ",\"video\":{\"locked\":" << (_vstat.locked ? "true" : "false") << ",\"carrier_hz\":" << _vstat.carrier_hz
     << ",\"clock_ppm\":" << _vstat.clock_ppm << ",\"evm_db\":" << _vstat.evm_db << ",\"frames\":" << _vstat.frames
-    << ",\"dropped\":" << _vstat.dropped << ",\"fps\":" << _fps << "}";
+    << ",\"dropped\":" << _vstat.dropped << ",\"fps\":" << _hfps << "}";
   std::string fc;  // the flight controller's name as the VTX sends it ("BTFL"; ff ff ff ff without one): bytes off the air
   for (int i = 1; i < 5 && _osd.have_status; i++)
     if (_osd.status[i] > 0x20 && _osd.status[i] < 0x7f) fc += char(_osd.status[i]);
-  o << ",\"link\":{\"packets\":" << _osd.packets << ",\"bad\":" << _osd.bad << ",\"fc\":"
-    << jstr(fc)
-    << ",\"cols\":" << _osd.cols << ",\"rows\":" << _osd.rows << "}";
-  o << ",\"channels\":[";
-  for (size_t i = 0; i < _channels.size(); i++) {
-    const auto &c = _channels[i];
-    o << (i ? "," : "") << "{\"name\":" << jstr(c.name) << ",\"mhz\":" << c.hz / 1e6 << ",\"evm\":" << c.evm_db
-      << ",\"age_s\":" << (t - c.seen_ms) / 1000 << "}";
-  }
-  o << "]}";
-  return o.str();
+  o << ",\"link\":{\"packets\":" << _osd.packets << ",\"bad\":" << _osd.bad << ",\"fc\":\"" << fc
+    << "\",\"cols\":" << _osd.cols << ",\"rows\":" << _osd.rows << "}";
 }
 
 }  // namespace kp

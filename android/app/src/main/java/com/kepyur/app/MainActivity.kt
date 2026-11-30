@@ -75,6 +75,8 @@ class MainActivity : Activity() {
     private var lastLabelTouch = 0L
     private var lastPilotsJson = ""
     private var watchingHz = 0.0
+    private var watchingKind = Native.ANALOG
+    private lateinit var osd: OsdView
 
     private val permAction = "com.kepyur.app.USB_PERMISSION"
 
@@ -100,6 +102,7 @@ class MainActivity : Activity() {
             registerReceiver(permReceiver, IntentFilter(permAction))
         }
         ui.post(poll)
+        ui.post(osdPoll)
         connect()
         intent?.let { debugExtras(it) }
     }
@@ -111,31 +114,51 @@ class MainActivity : Activity() {
         debugExtras(intent)
     }
 
-    /** adb shell am start -n com.kepyur.app/.MainActivity --ei watchrate 1|2 --ef gain 30 --ez comb true --ei antennas 1|2 --ef record 3 */
+    /** adb shell am start -n com.kepyur.app/.MainActivity --ei watchrate 1|2 --ef gain 30 --ez comb true --ei antennas 1|2 --ef record 3
+     *  --es scan analog|hdz|both          scan for those systems
+     *  --ef watch 5769 --es kind analog|hdz   tune there and decode it as that system (default analog), found or not
+     *  --ei pin 1|0|-1                    HDZero: Native.setPin
+     *  (gain 999: each system's own way again, the default; < 0: the chip's AGC) */
     private fun debugExtras(i: Intent) {
+        if (i.hasExtra("pin")) {
+            Native.setPin(i.getIntExtra("pin", -1))
+            Native.log("debug: pin ${i.getIntExtra("pin", -1)}")
+        }
+        if (i.hasExtra("scan") && state == State.RUNNING) {
+            val sys = when (i.getStringExtra("scan")) { "analog" -> Native.SCAN_ANALOG; "hdz" -> Native.SCAN_HDZERO; else -> Native.SCAN_BOTH }
+            Native.log("debug: scan ${i.getStringExtra("scan")}")
+            Native.scan(sys, 0.0, 0)
+        }
+        if (i.hasExtra("watch") && state == State.RUNNING) {
+            watchingHz = i.getFloatExtra("watch", 5769f) * 1e6
+            watchingKind = if (i.getStringExtra("kind") == "hdz") Native.HDZERO else Native.ANALOG
+            Native.log("debug: watch ${watchingHz / 1e6} MHz as ${i.getStringExtra("kind") ?: "analog"}")
+            Native.watch(watchingHz, watchingKind)
+            lastPilotsJson = ""
+        }
         if (i.hasExtra("gain")) {
             val g = i.getFloatExtra("gain", -1f).toDouble()
             Native.setGain(g)
-            Native.log("debug: gain ${if (g < 0) "AGC" else "$g dB"}")
-            if (watchingHz > 0 && state == State.RUNNING && !i.hasExtra("watchrate")) Native.watch(watchingHz)
+            Native.log("debug: gain ${if (g < 0) "AGC" else if (g >= 999) "auto" else "$g dB"}")
+            if (watchingHz > 0 && state == State.RUNNING && !i.hasExtra("watchrate")) Native.watch(watchingHz, watchingKind)
         }
         if (i.hasExtra("comb")) {
             val on = i.getBooleanExtra("comb", false)
             Native.setComb(on)
             Native.log("debug: comb ${if (on) "on" else "off"}")
-            if (watchingHz > 0 && state == State.RUNNING && !i.hasExtra("watchrate")) Native.watch(watchingHz)
+            if (watchingHz > 0 && state == State.RUNNING && !i.hasExtra("watchrate")) Native.watch(watchingHz, watchingKind)
         }
         if (i.hasExtra("antennas")) {
             val n = i.getIntExtra("antennas", 1)
             Native.setAntennas(n)
             Native.log("debug: antennas $n")
-            if (watchingHz > 0 && state == State.RUNNING && !i.hasExtra("watchrate")) Native.watch(watchingHz)
+            if (watchingHz > 0 && state == State.RUNNING && !i.hasExtra("watchrate")) Native.watch(watchingHz, watchingKind)
         }
         if (i.hasExtra("watchrate")) {
             val r = i.getIntExtra("watchrate", 2)
             Native.setWatchRate(r)
             Native.log("debug: watch rate_sel $r")
-            if (watchingHz > 0 && state == State.RUNNING) Native.watch(watchingHz)
+            if (watchingHz > 0 && state == State.RUNNING) Native.watch(watchingHz, watchingKind)
         }
         if (i.hasExtra("record")) {
             val secs = i.getFloatExtra("record", 3f).toDouble()
@@ -223,7 +246,7 @@ class MainActivity : Activity() {
             testPlan.add(2 to 60.0)   // 20 MS/s for 60 s
             nextTest()
         } else {
-            Native.scan()
+            Native.scan(Native.SCAN_BOTH, 0.0, 0)
             showPanel(true)
         }
     }
@@ -235,7 +258,7 @@ class MainActivity : Activity() {
             Native.log("usbtest: all done: ${testResults.joinToString(" | ")}")
             Native.log("usbtest: now decoding for the rest of the session (scan, then watch)")
             mode = "normal"
-            Native.scan()
+            Native.scan(Native.SCAN_BOTH, 0.0, 0)
             showPanel(true)
             return
         }
@@ -299,11 +322,21 @@ class MainActivity : Activity() {
         }
     }
 
+    private val osdPoll = object : Runnable {
+        override fun run() {
+            if (state == State.RUNNING && watchingKind == Native.HDZERO) osd.poll()
+            ui.postDelayed(this, 50)
+        }
+    }
+
     private fun render(s: JSONObject) {
         val m = s.optString("mode")
         val video = s.optJSONObject("video")
         val locked = video?.optBoolean("locked") ?: false
         watchingHz = if (m == "watch") s.optDouble("watch_hz") else watchingHz
+        if (m == "watch") watchingKind = if (s.optString("watch_kind") == "hdzero") Native.HDZERO else Native.ANALOG
+        // HDZero's OSD (the screen is kept through a lost lock, so it is hidden then)
+        osd.visibility = if (m == "watch" && watchingKind == Native.HDZERO && locked) View.VISIBLE else View.INVISIBLE
         // centre message
         val msg = when {
             state == State.USB2 -> "The adapter is running at USB 2.\nVideo needs USB 3: use the phone's USB-C port directly with a USB 3 OTG adapter or cable."
@@ -356,7 +389,8 @@ class MainActivity : Activity() {
         val pilots = s.optJSONArray("pilots") ?: return null
         for (i in 0 until pilots.length()) {
             val p = pilots.getJSONObject(i)
-            if (abs(p.optDouble("mhz") * 1e6 - watchingHz) < 4e6) return p
+            val kind = if (p.optString("kind") == "hdzero") Native.HDZERO else Native.ANALOG
+            if (kind == watchingKind && abs(p.optDouble("mhz") * 1e6 - watchingHz) < 4e6) return p
         }
         return null
     }
@@ -395,6 +429,9 @@ class MainActivity : Activity() {
         })
         videoFrame.addView(video, FrameLayout.LayoutParams(-1, -1))
         root.addView(videoFrame, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
+        osd = OsdView(this, videoFrame)
+        osd.visibility = View.INVISIBLE
+        root.addView(osd, FrameLayout.LayoutParams(-1, -1))
 
         label = TextView(this).apply {
             setTextColor(Color.WHITE)
@@ -439,7 +476,7 @@ class MainActivity : Activity() {
         panel.addView(ScrollView(this).apply { addView(pilotRows) }, LinearLayout.LayoutParams(-1, 0, 1f))
         val buttons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dpi(8f), 0, dpi(8f), 0) }
         buttons.addView(Button(this).apply {
-            text = "Rescan"; setOnClickListener { if (state == State.RUNNING) Native.scan() }
+            text = "Rescan"; setOnClickListener { if (state == State.RUNNING) Native.scan(Native.SCAN_BOTH, 0.0, 0) }
         }, LinearLayout.LayoutParams(0, -2, 1f))
         buttons.addView(Button(this).apply {
             text = "USB test"; setOnClickListener { if (state == State.RUNNING) { mode = "usbtest"; startWork() } }
@@ -488,7 +525,7 @@ class MainActivity : Activity() {
                 prefs().edit().putBoolean("comb", on).apply()
                 Native.setComb(on)
                 Native.log("settings: comb ${if (on) "on" else "off"}")
-                if (watchingHz > 0 && state == State.RUNNING) Native.watch(watchingHz)  // rebuilds the decoder
+                if (watchingHz > 0 && state == State.RUNNING) Native.watch(watchingHz, watchingKind)  // rebuilds the decoder
             }
         })
         body.addView(TextView(this).apply {
@@ -504,7 +541,7 @@ class MainActivity : Activity() {
                 prefs().edit().putBoolean("antennas2", on).apply()
                 Native.setAntennas(if (on) 2 else 1)
                 Native.log("settings: antennas ${if (on) 2 else 1}")
-                if (watchingHz > 0 && state == State.RUNNING) Native.watch(watchingHz)  // rebuilds the decoder
+                if (watchingHz > 0 && state == State.RUNNING) Native.watch(watchingHz, watchingKind)  // rebuilds the decoder
             }
         })
         body.addView(TextView(this).apply {
@@ -538,9 +575,9 @@ class MainActivity : Activity() {
 
     private fun pilotRow(p: JSONObject, m: String): View {
         val mhz = p.optDouble("mhz")
-        val selected = m == "watch" && abs(mhz * 1e6 - watchingHz) < 4e6
-        val snr = p.optDouble("snr")
-        val bars = when { snr >= 35 -> 4; snr >= 25 -> 3; snr >= 15 -> 2; else -> 1 }
+        val kind = if (p.optString("kind") == "hdzero") Native.HDZERO else Native.ANALOG
+        val selected = m == "watch" && kind == watchingKind && abs(mhz * 1e6 - watchingHz) < 4e6
+        val bars = p.optInt("bars", 1)  // native/radio/rules.h: from analog's SNR or HDZero's EVM
         val age = p.optLong("age_s")
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -548,8 +585,9 @@ class MainActivity : Activity() {
             setPadding(dpi(14f), dpi(12f), dpi(14f), dpi(12f))
             if (selected) setBackgroundColor(Color.rgb(20, 50, 77))
             setOnClickListener {
-                Native.watch(mhz * 1e6)
+                Native.watch(mhz * 1e6, kind)
                 watchingHz = mhz * 1e6
+                watchingKind = kind
                 lastPilotsJson = ""
                 showPanel(false)
             }

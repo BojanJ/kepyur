@@ -9,14 +9,24 @@ set(KEPYUR_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/..)
 option(KEPYUR_RADIO "Build the radio (wifi-sdr + devourer + libusb)" ON)
 
 # ---- DSP: no hardware, shared by the app and the desktop tools ----
+# analog
 add_library(kepyur_dsp STATIC dsp/video.cpp dsp/spectrum.cpp dsp/combine.cpp dsp/log.cpp)
 target_include_directories(kepyur_dsp PUBLIC dsp)
 target_compile_options(kepyur_dsp PRIVATE -O3 -ffast-math -Wall -Wextra)
 if(ANDROID)
   target_link_libraries(kepyur_dsp PUBLIC log)
 endif()
+# HDZero (from kepyur-hd; its notes: dsp/hdz/README.md)
+set(HDZ_DSP_SOURCES dsp/hdz/tables.cpp dsp/hdz/blocks.cpp dsp/hdz/resample.cpp dsp/hdz/fft.cpp dsp/hdz/frontend.cpp
+  dsp/hdz/datalink.cpp dsp/hdz/hdz.cpp)
+# -ffast-math lets complex multiplies inline (no NaN-checking __mulsc3) and float sums vectorise
+set_source_files_properties(${HDZ_DSP_SOURCES} PROPERTIES COMPILE_OPTIONS "-O3;-ffast-math")
+add_library(hdz_dsp STATIC ${HDZ_DSP_SOURCES})
+target_include_directories(hdz_dsp PUBLIC dsp/hdz)
+target_compile_options(hdz_dsp PRIVATE -Wall -Wextra)
 
 # ---- radio ----
+set(KEPYUR_RADIO_SOURCES radio/radio.cpp radio/watch_analog.cpp radio/watch_hdz.cpp radio/rules.cpp radio/cores.cpp)
 if(KEPYUR_RADIO)
   if(ANDROID)
     include(cmake/libusb_android.cmake)  # libusb from source + a pkg-config file devourer can find
@@ -31,27 +41,72 @@ if(KEPYUR_RADIO)
   if(ANDROID)
     target_link_libraries(devourer PUBLIC usb-1.0-static)
   endif()
-  add_library(kepyur_radio STATIC radio/radio.cpp)
+  add_library(kepyur_radio STATIC ${KEPYUR_RADIO_SOURCES})
   target_include_directories(kepyur_radio PUBLIC radio)
-  target_link_libraries(kepyur_radio PUBLIC kepyur_dsp wsdrcore)
+  target_link_libraries(kepyur_radio PUBLIC kepyur_dsp hdz_dsp wsdrcore)
   target_compile_options(kepyur_radio PRIVATE -O2 -Wall -Wextra)
 endif()
 
-# ---- kp_replay: the decoder on a recording. Desktop, and on a device for its speed (scripts/phone.sh bench) ----
+# ---- the decoders on a recording. Desktop, and on a device for their speed (scripts/phone.sh bench) ----
 add_executable(kp_replay tools/kp_replay.cpp)
 target_link_libraries(kp_replay PRIVATE kepyur_dsp)
 target_compile_options(kp_replay PRIVATE -O2 -Wall)
+add_executable(hdz_replay tools/hdz_replay.cpp)
+target_link_libraries(hdz_replay PRIVATE hdz_dsp)
+target_compile_options(hdz_replay PRIVATE -O2 -Wall -Wextra)
 
-# ---- desktop tools ----
+# ---- desktop tools and tests: ctest -L kp (wifi-sdr / devourer register their own, which are not built here) ----
 if(NOT ANDROID)
   find_package(Threads REQUIRED)
-  # tests: ctest -L kp (wifi-sdr / devourer register their own, which are not built here)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
   enable_testing()
+  set(PY ${Python3_EXECUTABLE})
+  set(T ${CMAKE_CURRENT_SOURCE_DIR}/tests)
   add_executable(kp_combine_test tests/combine_test.cpp)
   target_link_libraries(kp_combine_test PRIVATE kepyur_dsp)
   target_compile_options(kp_combine_test PRIVATE -O2 -Wall -Wextra -UNDEBUG)
   add_test(NAME combine COMMAND kp_combine_test)
-  set_tests_properties(combine PROPERTIES LABELS kp)
+  # the radio's rules (no hardware): the list of pilots, what is watched after a scan, USB faults, gain
+  add_executable(kp_radio_unit tests/radio_unit.cpp radio/rules.cpp radio/cores.cpp)
+  target_include_directories(kp_radio_unit PRIVATE radio)
+  target_compile_options(kp_radio_unit PRIVATE -O1 -g -Wall -Wextra)
+  add_test(NAME radio_unit COMMAND kp_radio_unit)
+  add_executable(hdz_queue tools/hdz_queue.cpp)  # the radio's front-end queue replayed on a recording (dsp/hdz/README.md)
+  target_link_libraries(hdz_queue PRIVATE hdz_dsp)
+  target_compile_options(hdz_queue PRIVATE -O2 -Wall -Wextra)
+
+  # HDZero's checks read kepyur-hd's recordings and Python reference (89 GB, not in any repository): they are
+  # only there where that directory is
+  set(KEPYUR_HDZ_SPIKE "${KEPYUR_ROOT}/../kepyur-hd/spike" CACHE PATH "kepyur-hd's spike directory (recordings, reference)")
+  set(HDZ_TESTS "")
+  if(EXISTS "${KEPYUR_HDZ_SPIKE}/rec")
+    option(HDZ_SANITIZE "Build hdz_unit (with its own copy of the dsp code) under AddressSanitizer + UBSan" ON)
+    add_executable(hdz_unit tests/hdz_unit.cpp ${HDZ_DSP_SOURCES})
+    target_include_directories(hdz_unit PRIVATE dsp/hdz)
+    target_compile_options(hdz_unit PRIVATE -O1 -g -Wall -Wextra -UNDEBUG)
+    if(HDZ_SANITIZE)
+      target_compile_options(hdz_unit PRIVATE -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+      target_link_options(hdz_unit PRIVATE -fsanitize=address,undefined)
+    endif()
+    add_executable(hdz_overload tests/hdz_overload.cpp)
+    target_link_libraries(hdz_overload PRIVATE hdz_dsp)
+    target_compile_options(hdz_overload PRIVATE -O2 -Wall -Wextra)
+    set(R ${CMAKE_BINARY_DIR}/hdz_replay)
+    add_test(NAME hdz_unit COMMAND hdz_unit ${KEPYUR_HDZ_SPIKE}/rec/r1-g12.cs16)
+    add_test(NAME hdz_blocks_coef COMMAND ${PY} ${T}/check_blocks.py coef ${R})
+    add_test(NAME hdz_blocks_rgb COMMAND ${PY} ${T}/check_blocks.py rgb ${R})
+    add_test(NAME hdz_frontend COMMAND ${PY} ${T}/check_frontend.py ${R} r1-g12 colours gratings-22 edges-05 levels-10)
+    foreach(m partial e2e chunks noise offset timeline pipe)
+      add_test(NAME hdz_${m} COMMAND ${PY} ${T}/check_frontend.py --${m} ${R})
+    endforeach()
+    add_test(NAME hdz_stress COMMAND ${PY} ${T}/check_stress.py ${R})
+    add_test(NAME hdz_datalink COMMAND ${PY} ${T}/check_datalink.py ${R})
+    add_test(NAME hdz_overload COMMAND hdz_overload ${KEPYUR_HDZ_SPIKE}/out/stress/loop.cs16)
+    add_test(NAME hdz_antennas COMMAND ${PY} ${T}/check_antennas.py ${R})
+    set(HDZ_TESTS hdz_unit hdz_blocks_coef hdz_blocks_rgb hdz_frontend hdz_partial hdz_e2e hdz_chunks hdz_noise hdz_offset
+      hdz_timeline hdz_pipe hdz_stress hdz_datalink hdz_overload hdz_antennas)
+  endif()
+
   if(KEPYUR_RADIO)
     # wifi-sdr's own tool (built there only when it is the top-level project): a cold-plugged adapter is at USB 2,
     # build/desktop/wsdr_usbmode --bus N --port P --to 3 switches it before kp_live
@@ -63,11 +118,17 @@ if(NOT ANDROID)
     # kp_live with a simulated receiver that plays a recording back as a tunable adapter (KP_SIM_FILE):
     # the scan -> pick -> watch flow end to end without hardware. sim_receiver.o supplies every
     # wsdr::Receiver symbol, so the archive's receiver.o is never pulled in.
-    add_executable(kp_sim tools/kp_live.cpp radio/radio.cpp tools/sim_receiver.cpp)
+    add_executable(kp_sim tools/kp_live.cpp ${KEPYUR_RADIO_SOURCES} tools/sim_receiver.cpp)
     target_include_directories(kp_sim PRIVATE radio)
-    target_link_libraries(kp_sim PRIVATE kepyur_dsp wsdrcore Threads::Threads)
+    target_link_libraries(kp_sim PRIVATE kepyur_dsp hdz_dsp wsdrcore Threads::Threads)
     target_compile_options(kp_sim PRIVATE -O2 -Wall)
+    # the radio end to end on recordings: HDZero's from kepyur-hd, analog's from rec/ (each part skipped where
+    # its recording is not)
+    add_test(NAME sim COMMAND ${PY} ${T}/check_sim.py ${CMAKE_BINARY_DIR}/kp_sim)
+    list(APPEND HDZ_TESTS sim)
   endif()
+  set_tests_properties(combine radio_unit ${HDZ_TESTS} PROPERTIES LABELS kp
+    ENVIRONMENT "KEPYUR_HDZ_SPIKE=${KEPYUR_HDZ_SPIKE};KEPYUR_REC=${KEPYUR_ROOT}/rec")
 endif()
 
 # ---- Android JNI ----

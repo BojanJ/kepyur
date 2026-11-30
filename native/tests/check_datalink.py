@@ -12,7 +12,7 @@ import os
 import subprocess
 import sys
 
-REC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "spike", "rec")
+REC = os.path.join(os.environ.get("KEPYUR_HDZ_SPIKE") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "kepyur-hd", "spike"), "rec")
 
 
 def run(tool, name):

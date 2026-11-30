@@ -132,12 +132,12 @@ void run(const std::string &line) {
     } else if (op == "scan") {
       double mhz = 0;
       in >> mhz;
-      g_radio->scan(mhz * 1e6);
+      g_radio->scan(kp::kAnalog, mhz * 1e6);
       reply(op, true, "scanning");
     } else if (op == "watch") {
       double mhz = 0;
       in >> mhz;
-      g_radio->watch(mhz * 1e6);
+      g_radio->watch(mhz * 1e6, kp::Kind::Analog);
       reply(op, true, "watching");
     } else if (op == "test") {
       int r = 2;

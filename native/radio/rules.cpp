@@ -5,20 +5,37 @@
 
 namespace kp {
 
-double finish_scan(std::vector<Channel> &list, const std::vector<Channel> &found, double resume_hz, int64_t now_ms) {
+int Pilot::bars() const { return kind == Kind::Hdz ? evm_bars(evm_db) : snr_bars(snr_db); }
+
+void merge_pilots(std::vector<Pilot> &list, const std::vector<Pilot> &found) {
   for (const auto &f : found) {
-    auto it = std::find_if(list.begin(), list.end(), [&](const Channel &c) { return c.name == f.name; });
+    auto it = std::find_if(list.begin(), list.end(),
+                           [&](const Pilot &p) { return p.kind == f.kind && std::fabs(p.hz - f.hz) < 4e6; });
+    const bool much_worse = it != list.end() && (f.kind == Kind::Hdz ? f.evm_db > it->evm_db + 3 : f.snr_db < it->snr_db - 3);
     if (it == list.end()) list.push_back(f);
-    else if (f.evm_db <= it->evm_db + 3) *it = f;  // prefer the newer sighting unless much worse
-    else it->seen_ms = f.seen_ms;
+    else if (much_worse) it->seen_ms = f.seen_ms;
+    else *it = f;
   }
-  std::stable_sort(list.begin(), list.end(), [](const Channel &a, const Channel &b) { return a.evm_db < b.evm_db; });
+  list.erase(std::remove_if(list.begin(), list.end(), [&](const Pilot &a) {
+    if (a.kind != Kind::Analog) return false;
+    return std::any_of(list.begin(), list.end(), [&](const Pilot &h) {
+      return h.kind == Kind::Hdz && std::fabs(h.hz - a.hz) < 8e6 && h.seen_ms >= a.seen_ms - 60000;
+    });
+  }), list.end());
+  std::stable_sort(list.begin(), list.end(), [](const Pilot &a, const Pilot &b) {
+    if (a.bars() != b.bars()) return a.bars() > b.bars();
+    if (a.kind != b.kind) return a.kind == Kind::Hdz;
+    return a.kind == Kind::Hdz ? a.evm_db < b.evm_db : a.snr_db > b.snr_db;
+  });
+}
+
+Next next_watch(const std::vector<Pilot> &list, double resume_hz, Kind resume_kind, int64_t scan_t0_ms) {
   if (resume_hz > 0)
-    for (const auto &c : list)
-      if (std::fabs(c.hz - resume_hz) < 4e6) return c.hz;
-  for (const auto &c : list)
-    if (c.seen_ms >= now_ms - 60000) return c.hz;
-  return resume_hz > 0 ? resume_hz : 0;
+    for (const auto &p : list)
+      if (p.kind == resume_kind && std::fabs(p.hz - resume_hz) < 4e6) return {p.hz, p.kind};
+  for (const auto &p : list)
+    if (p.seen_ms >= scan_t0_ms) return {p.hz, p.kind};
+  return {resume_hz > 0 ? resume_hz : 0, resume_kind};
 }
 
 void FaultWindow::add(int64_t now_ms) {
@@ -41,6 +58,8 @@ double GainControl::update(double rms) {
   skip_ = g != gain_;
   return gain_ = g;
 }
+
+int snr_bars(float snr_db) { return snr_db >= 35 ? 4 : snr_db >= 25 ? 3 : snr_db >= 15 ? 2 : 1; }
 
 int evm_bars(float evm_db) {
   return std::clamp(static_cast<int>(std::floor((-evm_db - 10) / 3)), 1, 4);

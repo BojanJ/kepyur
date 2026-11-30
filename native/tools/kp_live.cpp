@@ -1,11 +1,16 @@
-// kp_live: kepyur's radio (scan / watch / stream test) on the desktop with the adapter plugged in.
-//   kp_live --scan [--frames]               scan, then watch the strongest pilot
-//   kp_live --watch 5769 [--frames]         watch one frequency (MHz)
+// kp_live: kepyur's radio (scan / watch / stream test) on the desktop with the adapter plugged in; kp_sim is the
+// same program against a recording played back as a tunable adapter (tools/sim_receiver.cpp).
+//   kp_live --scan [analog|hdz|both]        scan for those systems (default both), then watch the best pilot
+//   kp_live --watch 5769 [--kind analog|hdz]  watch one frequency (MHz) as that system (default analog), whether
+//                                           or not anything is there
 //   kp_live --test 1 60                     stream test: rate_sel (1 = 40 MS/s, 2 = 20 MS/s), seconds
 //   ... --antennas 2                        both of the adapter's antennas, combined (default 1)
+//   ... --gain DB|auto                      fixed gain, or each system's own way (the default)
 //   ... --record SECONDS PREFIX             save the first SECONDS of the watch as PREFIX.cs16 + .json (two
 //                                           antennas: + PREFIX-b.cs16), then stop
 //   ... --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 720x480 -framerate 60 -fflags nobuffer -i -
+//                                           (HDZero: 960x720)
+// Status JSON goes to stderr once a second.
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -22,13 +27,22 @@ static std::atomic<bool> g_stop{false};
 
 int main(int argc, char **argv) {
   std::string mode = "scan";
-  double mhz = 5769, secs = 60, rec_secs = 0;
+  double mhz = 5769, secs = 60, rec_secs = 0, gain = Radio::kGainAuto;
+  int systems = kBoth;
+  Kind kind = Kind::Analog;
+  const auto is_hdz = [](const std::string &v) { return v == "hdz" || v == "hdzero"; };
   std::string rec_prefix;
   int rate = 1, antennas = 1;
   bool frames = false;
   for (int i = 1; i < argc; i++) {
     const std::string k = argv[i];
-    if (k == "--scan") mode = "scan";
+    if (k == "--scan") {
+      mode = "scan";
+      const std::string v = i + 1 < argc ? argv[i + 1] : "";
+      if (v == "analog" || v == "both" || is_hdz(v)) systems = v == "analog" ? kAnalog : v == "both" ? kBoth : kHdz, i++;
+    }
+    else if (k == "--kind" && i + 1 < argc) kind = is_hdz(argv[++i]) ? Kind::Hdz : Kind::Analog;
+    else if (k == "--gain" && i + 1 < argc) gain = std::string(argv[++i]) == "auto" ? Radio::kGainAuto : std::atof(argv[i]);
     else if (k == "--watch" && i + 1 < argc) { mode = "watch"; mhz = std::atof(argv[++i]); }
     else if (k == "--test" && i + 2 < argc) { mode = "test"; rate = std::atoi(argv[++i]); secs = std::atof(argv[++i]); }
     else if (k == "--frames") frames = true;
@@ -36,8 +50,8 @@ int main(int argc, char **argv) {
     else if (k == "--record" && i + 2 < argc) { rec_secs = std::atof(argv[++i]); rec_prefix = argv[++i]; }
     else if (k == "-v") set_log_debug(true);
     else {
-      std::fprintf(stderr, "usage: kp_live [--scan | --watch MHZ | --test RATE_SEL SECONDS] [--antennas 1|2] "
-                           "[--record SECONDS PREFIX] [--frames] [-v]\n");
+      std::fprintf(stderr, "usage: kp_live [--scan [analog|hdz|both] | --watch MHZ [--kind analog|hdz] | --test RATE_SEL "
+                           "SECONDS] [--antennas 1|2] [--gain DB|auto] [--record SECONDS PREFIX] [--frames] [-v]\n");
       return 2;
     }
   }
@@ -45,7 +59,7 @@ int main(int argc, char **argv) {
   std::signal(SIGTERM, [](int) { g_stop = true; });
   std::signal(SIGPIPE, [](int) { g_stop = true; });
   Radio radio([&](const Frame &f) {
-    if (frames) {
+    if (frames && !g_stop) {
       std::fwrite(f.data, 1, static_cast<size_t>(f.width) * f.height * 4, stdout);
       std::fflush(stdout);
     }
@@ -57,9 +71,10 @@ int main(int argc, char **argv) {
     return 1;
   }
   radio.set_antennas(antennas);
+  radio.set_gain(gain);
   if (rec_secs > 0) radio.record(rec_secs, rec_prefix);
-  if (mode == "scan") radio.scan();
-  else if (mode == "watch") radio.watch(mhz * 1e6);
+  if (mode == "scan") radio.scan(systems);
+  else if (mode == "watch") radio.watch(mhz * 1e6, kind);
   else radio.stream_test(rate, secs);
   const auto t0 = std::chrono::steady_clock::now();
   while (!g_stop) {

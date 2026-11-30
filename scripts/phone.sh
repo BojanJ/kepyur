@@ -6,12 +6,16 @@
 #   scripts/phone.sh install                 build + install the debug APK
 #   scripts/phone.sh usbtest                 40 MS/s 60 s + 20 MS/s 60 s stream test, then scan/watch; pulls logs
 #   scripts/phone.sh run                     start normally (scan, list, watch)
+#   scripts/phone.sh scan analog|hdz|both    while the app runs: scan for those systems
+#   scripts/phone.sh tune MHZ analog|hdz     while the app runs: watch that frequency as that system, found or not
 #   scripts/phone.sh logs [NAME]             pull kepyur.log + logcat into logs/<date>-NAME/
 #   scripts/phone.sh record2 [SECONDS]       while the app is watching: record both antennas (default 5 s) and
 #                                            pull the take into rec/ (then: scripts/antennas.sh rec/NAME.cs16)
 #   scripts/phone.sh bench [REC.cs16]        the decoder's speed on the device, no adapter: kp_replay on 1.2 s of a
 #                                            two-antenna take (default rec/ab-still.cs16), one antenna and both, on
 #                                            a fastest core and on one of the next class
+#   scripts/phone.sh bench-hdz               the same for HDZero: hdz_replay --bench on kepyur-hd's r1-g12
+#                                            (KEPYUR_HDZ_SPIKE, default ../kepyur-hd/spike)
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 PKG=com.kepyur.app
@@ -33,7 +37,7 @@ pull_logs() {
   adb shell getprop ro.product.model > "$dir/device.txt" || true
   adb shell dumpsys usb > "$dir/dumpsys-usb.txt" 2>/dev/null || true
   echo "logs -> $dir"
-  grep -E "usbtest|test: result|usb3 switch|radio:|open failed|error" "$dir/kepyur.log" | tail -30 || true
+  grep -E "usbtest|test: result|usb3 switch|radio:|scan:|status:|open failed|error" "$dir/kepyur.log" | tail -30 || true
 }
 
 bench() {
@@ -70,6 +74,37 @@ bench() {
   done
 }
 
+# speeds from hdz_replay --bench's stage lines (r1-g12 is 2.0 s of signal)
+speeds() {
+  awk '/speed/ { for (i = 1; i <= NF; i++) if ($i == "speed") w = $(i + 1) }
+       /resample/ { r = $(NF - 1) + 0 } /sync \+ FFT/ { s = $(NF - 1) + 0 } /equalize \+ demap/ { e = $(NF - 1) + 0 }
+       END { m = r > s + e ? r : s + e
+             printf "  whole %s x | front end %.2f x | after resampler split %.2f x\n", w, 2.0 / (r + s + e), 2.0 / m }'
+}
+
+bench_hdz() {
+  local B=$ROOT/build/android-bench D=/data/local/tmp/kepyur REC=${KEPYUR_HDZ_SPIKE:-$ROOT/../kepyur-hd/spike}/rec/r1-g12.cs16
+  [ -f "$REC" ] || { echo "no $REC" >&2; exit 1; }
+  cmake -S "$ROOT/native" -B "$B" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake" \
+    -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=29 -DANDROID_STL=c++_static -DCMAKE_BUILD_TYPE=Release -DKEPYUR_RADIO=OFF > /dev/null
+  ninja -C "$B" hdz_replay > /dev/null
+  adb shell mkdir -p $D
+  adb push "$B/hdz_replay" $D/ > /dev/null
+  [ "$(adb shell stat -c %s $D/r1-g12.cs16 2>/dev/null | tr -d '\r')" = "$(stat -c %s "$REC")" ] || adb push "$REC" $D/
+  # core classes by max frequency: the fastest (a phone's X925), then one of the second fastest
+  local freqs big mid c out
+  freqs=$(adb shell 'for c in /sys/devices/system/cpu/cpu[0-9]*; do echo ${c##*cpu} $(cat $c/cpufreq/cpuinfo_max_freq); done' | tr -d '\r')
+  echo "$freqs" | sort -k2,2nr -k1,1n | awk '{ print "  cpu" $1 " " $2 / 1e6 " GHz" }'
+  big=$(echo "$freqs" | sort -k2,2nr | head -1 | cut -d' ' -f1)
+  mid=$(echo "$freqs" | awk -v f="$(echo "$freqs" | sort -k2,2nr | head -1 | cut -d' ' -f2)" '$2 < f' | sort -k2,2nr | head -1 | cut -d' ' -f1)
+  for c in $big $mid; do
+    echo "== cpu$c"
+    out=$(adb shell taskset "$(printf '%x' $((1 << c)))" $D/hdz_replay $D/r1-g12.cs16 --bench | tr -d '\r')
+    echo "$out"
+    echo "$out" | speeds
+  done
+}
+
 case "${1:-}" in
   pair) adb pair "$2" "$3" ;;
   connect) adb connect "$2"; adb devices ;;
@@ -93,6 +128,8 @@ case "${1:-}" in
     adb shell am force-stop $PKG
     adb shell am start -n $PKG/.MainActivity
     ;;
+  scan) adb shell am start -n $PKG/.MainActivity --es scan "${2:-both}" > /dev/null ;;
+  tune) adb shell am start -n $PKG/.MainActivity --ef watch "$2" --es kind "${3:-analog}" > /dev/null ;;
   logs) pull_logs "${2:-session}" ;;
   record2)
     secs=${2:-5}
@@ -115,5 +152,6 @@ case "${1:-}" in
     echo "take -> $ROOT/rec/$name.cs16 (+ -b.cs16). Next: scripts/antennas.sh rec/$name.cs16"
     ;;
   bench) bench "${2:-}" ;;
-  *) sed -n '2,15p' "$0"; exit 2 ;;
+  bench-hdz) bench_hdz ;;
+  *) sed -n '2,19p' "$0"; exit 2 ;;
 esac

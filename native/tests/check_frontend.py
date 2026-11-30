@@ -26,7 +26,7 @@ import tempfile
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SPIKE = os.path.join(HERE, "..", "..", "spike")
+SPIKE = os.environ.get("KEPYUR_HDZ_SPIKE") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "kepyur-hd", "spike")
 REF = os.path.join(SPIKE, "out", "ref")
 STREAM = 334180
 NOTCH = (64, 80)

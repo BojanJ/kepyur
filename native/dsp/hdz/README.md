@@ -1,5 +1,12 @@
 # kepyur-hd native decoder
 
+> These are kepyur-hd's notes as they stood when it was merged into kepyur (2026-11-30); the measurements hold,
+> the paths and names are that project's. Here: `dsp/` is `native/dsp/hdz/`, its radio is
+> `native/radio/watch_hdz.cpp` (the shared half in `radio.cpp`), `hdz_live` / `hdz_sim` are
+> `kp_live --kind hdz` / `kp_sim`, `HDZ_SIM_*` are `KP_SIM_*`, the build directory is `build/desktop`
+> (`scripts/build-desktop.sh`), the tests `ctest -L kp` there, and `spike/` stayed in the kepyur-hd directory
+> (`-DKEPYUR_HDZ_SPIKE=`).
+
 C++20 library that turns 40 MS/s IQ samples of an HDZero VTX into 960 × 720 RGBX frames, and the desktop
 tool `hdz_replay` that runs it over `.cs16` recordings. A port of the Python spike (`spike/thumb.py`,
 `spike/ofdm.py`), checked against it. Design: `docs/superpowers/specs/2026-11-20-native-decoder-design.md`.

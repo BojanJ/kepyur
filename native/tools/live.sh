@@ -9,13 +9,13 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$HERE/../..
 WSDR=${WSDR:-$ROOT/../vtx-spike/build-wsdr}
-REPLAY=${REPLAY:-$ROOT/native/build/hdz_replay}
+REPLAY=${REPLAY:-$ROOT/build/desktop/hdz_replay}
 CENTRE=${1:-132}; GAIN=${2:-12}
 PRIMARY=$((CENTRE - 2))
 # wifi-sdr Receiver::igi_for: 0x50 = least gain, 0.95 dB per step down to 0x1C
 IGI=$((0x50 - (GAIN * 100 + 47) / 95)); IGI=$((IGI < 0x1C ? 0x1C : IGI > 0x50 ? 0x50 : IGI))
 [ -x "$WSDR/wsdr_probe" ] || { echo "no recorder at $WSDR/wsdr_probe (set WSDR=...)" >&2; exit 1; }
-[ -x "$REPLAY" ] || { echo "no decoder at $REPLAY: build native/ first (see native/README.md)" >&2; exit 1; }
+[ -x "$REPLAY" ] || { echo "no decoder at $REPLAY: scripts/build-desktop.sh first" >&2; exit 1; }
 
 find_bu() {
   for d in /sys/bus/usb/devices/*; do
@@ -52,7 +52,7 @@ echo "live: centre $((5000 + 5 * CENTRE)) MHz, gain $GAIN dB (igi $IGI); waiting
 "$WSDR/wsdr_probe" stream --vid 0x$VID --pid 0x$PID --channel "$PRIMARY" --bw 40 --rate 1 --dfir 40 \
   --igi "$IGI" --nocca --seconds 86400 --out "$DIR/live" > "$DIR/probe.log" 2>&1 &
 PROBE=$!
-# ffplay from the user profile needs LD_LIBRARY_PATH unset on this PC (native/README.md)
+# ffplay from the user profile needs LD_LIBRARY_PATH unset on this PC (native/dsp/hdz/README.md)
 "$REPLAY" "$DIR/live.cs16" --frames | env -u LD_LIBRARY_PATH ffplay -hide_banner -loglevel error \
   -window_title "HDZero live" -fflags nobuffer -framedrop \
   -f rawvideo -pixel_format rgb0 -video_size 960x720 -framerate 60 -i - || true

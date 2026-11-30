@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""The radio's scan and watch through hdz_sim (a recording played back as a tunable adapter, real time).
-usage: check_sim.py HDZ_SIM"""
+"""The radio's scan and watch through kp_sim (a recording played back as a tunable adapter, real time): HDZero on
+kepyur-hd's recordings (KEPYUR_HDZ_SPIKE, default ../kepyur-hd/spike), analog on rec/ (KEPYUR_REC), both systems'
+scans on each. A part whose recording is not there is skipped.
+usage: check_sim.py KP_SIM [hdzero|analog]"""
 import json, os, select, subprocess, sys, tempfile, time
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..')
-REC = os.path.join(ROOT, 'spike', 'rec')
+REC = os.path.join(os.environ.get('KEPYUR_HDZ_SPIKE') or os.path.join(ROOT, '..', 'kepyur-hd', 'spike'), 'rec')
+AREC = os.environ.get('KEPYUR_REC') or os.path.join(ROOT, 'rec')
 FRAME = 960 * 720 * 4
 
 
 def run(sim, rec, args, seconds, **more_env):
-    env = dict(os.environ, HDZ_SIM_FILE=os.path.join(REC, rec), **dict({'HDZ_SIM_CENTRE': '5660e6'}, **more_env))
+    env = dict(os.environ, KP_SIM_FILE=os.path.join(REC, rec), KP_SIM_CENTRE='5660e6')
+    env.update(more_env)
     p = subprocess.Popen([sim] + args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     out = bytearray()
     t_first = t_last = None  # when the first and the last whole frame had arrived (start-up time does not count)
@@ -39,26 +43,50 @@ def check(cond, what, st):
     print('ok  ', what)
 
 
-def main():
-    sim = sys.argv[1]
-    st, _, _ = run(sim, 'r1-g12.cs16', ['--scan'], 12)
-    check([c['name'] for c in st['channels']] == ['R1'], 'r1-g12 scan lists R1 only', st)
-    check(st['mode'] == 'watch' and st['watch_hz'] == 5658e6, 'and watches it', st)
+def hdzero(sim):
+    st, _, _ = run(sim, 'r1-g12.cs16', ['--scan', 'hdz'], 12)
+    check([(c['kind'], c['name']) for c in st['pilots']] == [('hdzero', 'R1')], 'r1-g12 HDZero scan lists R1 only', st)
+    check(st['mode'] == 'watch' and st['watch_hz'] == 5658e6 and st['watch_kind'] == 'hdzero', 'and watches it', st)
     v = st['video']
     check(v['locked'] and v['fps'] >= 50, 'locked, %.0f fps' % v['fps'], st)
     check(st.get('fe_dropped') == 0 and st.get('eq_dropped') == 0 and st['decode_dropped'] == 0 and st['dropped'] == 0,
           'nothing dropped (front end %s, equalizer %s, decode %d, usb %d)'
           % (st.get('fe_dropped'), st.get('eq_dropped'), st['decode_dropped'], st['dropped']), st)
 
-    st, _, _ = run(sim, 'off-r1.cs16', ['--scan'], 6)
-    check(st['channels'] == [] and st['mode'] == 'idle', 'off-r1 (VTX off) scan: nothing listed, idle', st)
+    # what the UI reads without knowing the system, and the latency behind it
+    w, lat = st['watch'], st['latency']
+    check(w['kind'] == 'hdzero' and w['name'] == 'R1' and w['locked'] and w['fps'] >= 50 and 1 <= w['bars'] <= 4
+          and w['usb'] == 'ok' and w['dropped'] == 0 and 0 < w['load'] < 1,
+          'watch block: %s' % json.dumps(w), st)
+    stages = sum(v for k, v in lat.items() if k != 'total')
+    check(abs(lat['frame'] - 8.9) < 0.05 and abs(stages - lat['total']) < 0.01 and abs(w['latency_ms'] - lat['total']) < 0.01
+          and lat['frame'] < lat['total'] < 60 and all(v >= 0 for v in lat.values()),
+          'latency %.1f ms = %s' % (lat['total'], ' + '.join('%s %.1f' % kv for kv in lat.items() if kv[0] != 'total')), st)
 
-    st, out, rate = run(sim, 'r1-g12.cs16', ['--watch', '5658', '--frames'], 6)
+    st, _, _ = run(sim, 'off-r1.cs16', ['--scan', 'hdz'], 6)
+    check(st['pilots'] == [] and st['mode'] == 'idle', 'off-r1 (VTX off) scan: nothing listed, idle', st)
+
+    # both systems on an HDZero carrier: listed once, as HDZero (the analog sweep must not list it too)
+    st, _, _ = run(sim, 'r1-g12.cs16', ['--scan', 'both'], 14)
+    check([(c['kind'], c['name']) for c in st['pilots']] == [('hdzero', 'R1')] and st['watch_kind'] == 'hdzero'
+          and st['video']['locked'], 'r1-g12 scan for both: R1 once, as HDZero, watched and locked', st)
+    st, _, _ = run(sim, 'r1-g12.cs16', ['--scan', 'analog'], 10)
+    check(st['pilots'] == [] and st['mode'] == 'idle', 'r1-g12 analog scan: an HDZero carrier is not analog video', st)
+
+    # a frequency with nothing on it, as either system: tuned and watched all the same
+    for kind in ('hdz', 'analog'):
+        st, _, _ = run(sim, 'r1-g12.cs16', ['--watch', '5800', '--kind', kind], 5)
+        w = st.get('watch', {})
+        check(st['mode'] == 'watch' and st['watch_hz'] == 5800e6 and not w.get('locked') and w.get('bars') == 0
+              and w.get('kind') == ('hdzero' if kind == 'hdz' else 'analog') and st['rx_state'] == 'streaming'
+              and st['restarts'] == 0, 'watch 5800 MHz (nothing there) as %s: watching, not locked' % kind, st)
+
+    st, out, rate = run(sim, 'r1-g12.cs16', ['--watch', '5658', '--kind', 'hdz', '--frames'], 6)
     check(len(out) % FRAME == 0 and len(out) // FRAME >= 100 and rate >= 50,
           'watch R1: %d whole frames, %.1f a second once they come' % (len(out) // FRAME, rate), st)
 
     # the stream jams 3 s in (as on a Quest 3S): the radio reopens the adapter at the first failed restart
-    st, out, _ = run(sim, 'r1-g12.cs16', ['--watch', '5658', '--frames'], 10, HDZ_SIM_JAM_S='3')
+    st, out, _ = run(sim, 'r1-g12.cs16', ['--watch', '5658', '--kind', 'hdz', '--frames'], 10, KP_SIM_JAM_S='3')
     v = st['video']
     check(st['reopens'] == 1 and st['rx_state'] == 'streaming' and v['locked'] and v['fps'] >= 50,
           'jam at 3 s: 1 reopen (%s), streaming and locked again, %.0f fps, %d frames'
@@ -66,14 +94,14 @@ def main():
 
     # a bad spell: the five opens after the jam jam at once too. The radio must not stop (it once did after three
     # reopens without a bank, and only a replug brought the picture back) but go on, slower, until a stream holds
-    st, out, _ = run(sim, 'r1-g12.cs16', ['--watch', '5658', '--frames'], 34, HDZ_SIM_JAM_S='2', HDZ_SIM_JAM_OPENS='5')
+    st, out, _ = run(sim, 'r1-g12.cs16', ['--watch', '5658', '--kind', 'hdz', '--frames'], 34, KP_SIM_JAM_S='2', KP_SIM_JAM_OPENS='5')
     v = st['video']
     check(st['reopens'] == 6 and st['rx_state'] == 'streaming' and v['locked'] and v['fps'] >= 50,
           'jam at 2 s, then 5 opens that jam: 6 reopens (%s), streaming and locked again, %.0f fps'
           % (st['reopens'], v['fps']), st)
 
     # the data link through the radio's threads: a VTX on a drone (weak: the picture is broken), Betaflight's OSD
-    st, _, _ = run(sim, 'osd-kepyur-g33-4s.cs16', ['--watch', '5658'], 8)
+    st, _, _ = run(sim, 'osd-kepyur-g33-4s.cs16', ['--watch', '5658', '--kind', 'hdz'], 8)
     k = st['link']
     check(k['fc'] == 'BTFL' and (k['cols'], k['rows']) == (50, 18) and k['packets'] >= 500,
           'drone recording: FC %s, OSD %d x %d, %d packets (%d bad)' % (k['fc'], k['cols'], k['rows'], k['packets'], k['bad']), st)
@@ -83,9 +111,11 @@ def main():
     if all(os.path.exists(os.path.join(REC, two + e)) for e in ('.cs16', '-b.cs16')):
         with tempfile.TemporaryDirectory() as tmp:
             pre = os.path.join(tmp, 'rec')
-            st, _, _ = run(sim, two + '.cs16', ['--watch', '5695', '--antennas', '2', '--record', '1', pre], 8, HDZ_SIM_CENTRE='5695e6')
+            # (kp_live stops when a recording is done: the take and the 8 s watch are two runs)
+            run(sim, two + '.cs16', ['--watch', '5695', '--kind', 'hdz', '--antennas', '2', '--record', '1', pre], 4, KP_SIM_CENTRE='5695e6')
             size = [os.path.getsize(pre + e) if os.path.exists(pre + e) else -1 for e in ('.cs16', '-b.cs16')]
             meta = json.load(open(pre + '.json')) if os.path.exists(pre + '.json') else {}
+        st, _, _ = run(sim, two + '.cs16', ['--watch', '5695', '--kind', 'hdz', '--antennas', '2'], 8, KP_SIM_CENTRE='5695e6')
         v = st['video']
         # (the 3 s the simulator loops has a seam, and the start is not counted out: 60 a second would be 480)
         check(st.get('antennas') == 2 and v['frames'] >= 360 and st.get('fe_dropped') == 0 and st['dropped'] == 0,
@@ -93,16 +123,57 @@ def main():
               % (v['frames'], v['evm_db'], st.get('fe_dropped'), st['dropped']), st)
         check(size[0] == size[1] == 4 * meta.get('samples', 0) > 0 and meta.get('antennas') == 2,
               'recorded both antennas: %s bytes, json %s' % (size, meta), st)
-        st, _, _ = run(sim, two + '.cs16', ['--watch', '5695', '--antennas', '1'], 8, HDZ_SIM_CENTRE='5695e6')
+        st, _, _ = run(sim, two + '.cs16', ['--watch', '5695', '--kind', 'hdz', '--antennas', '1'], 8, KP_SIM_CENTRE='5695e6')
         check(st.get('antennas') == 1 and st['video']['frames'] < 60,
               'the same with one antenna: %d frames' % st['video']['frames'], st)
     else:
         print('skip two antennas: no', two)
     # an adapter (here: a recording) with one path, asked for two: one antenna, as ever
-    st, _, _ = run(sim, 'r1-g12.cs16', ['--watch', '5658', '--antennas', '2'], 6)
+    st, _, _ = run(sim, 'r1-g12.cs16', ['--watch', '5658', '--kind', 'hdz', '--antennas', '2'], 6)
     v = st['video']
     check(st.get('antennas') == 1 and v['locked'] and v['fps'] >= 50,
           'two antennas asked of an adapter with one path: antennas %s, locked, %.0f fps' % (st.get('antennas'), v['fps']), st)
+
+
+def analog(sim):
+    name = 'ab-still'  # 40 MS/s at 5770 MHz, a camera on R4, both antennas
+    meta = json.load(open(os.path.join(AREC, name + '.json')))
+    env = dict(KP_SIM_FILE=os.path.join(AREC, name + '.cs16'), KP_SIM_CENTRE='%d' % meta['centre_hz'])
+    st, _, _ = run(sim, '', ['--scan', 'analog'], 12, **env)
+    p = st['pilots']
+    check(len(p) == 1 and p[0]['kind'] == 'analog' and p[0]['name'] == 'R4' and p[0]['std'] in ('NTSC', 'PAL'),
+          '%s analog scan lists R4 only (%s)' % (name, p and p[0]['std']), st)
+    w, v = st.get('watch', {}), st['video']
+    check(st['mode'] == 'watch' and st['watch_kind'] == 'analog' and v['locked'] and v['fps'] >= 45
+          and w.get('kind') == 'analog' and w.get('locked') and 1 <= w.get('bars', 0) <= 4 and w.get('latency_ms', 0) > 5,
+          'and watches it: locked, %.0f fps, watch block %s' % (v['fps'], json.dumps(w)), st)
+    st, _, _ = run(sim, '', ['--scan', 'hdz'], 6, **env)
+    check(st['pilots'] == [] and st['mode'] == 'idle', '%s HDZero scan: an analog carrier is not HDZero' % name, st)
+    st, out, _ = run(sim, '', ['--scan', 'both', '--frames'], 14, **env)
+    p = st['pilots']
+    check(len(p) == 1 and p[0]['kind'] == 'analog' and st['watch_kind'] == 'analog' and st['video']['locked']
+          and len(out) > 100 * 720 * 480 * 4, '%s scan for both: R4 once, as analog, watched, %d MB of frames'
+          % (name, len(out) >> 20), st)
+    st, _, _ = run(sim, '', ['--watch', '%.1f' % p[0]['mhz'], '--kind', 'analog', '--antennas', '2'], 6, **env)
+    check(st['antennas'] == 2 and st['video']['locked'] and len(st.get('ant_snr_db', [])) == 2,
+          'two antennas: locked, per-antenna SNR %s' % st.get('ant_snr_db'), st)
+
+
+def main():
+    sim = sys.argv[1]
+    only = sys.argv[2] if len(sys.argv) > 2 else ''  # "hdzero" or "analog": that part alone
+    if only == 'analog':
+        pass
+    elif os.path.exists(os.path.join(REC, 'r1-g12.cs16')):
+        hdzero(sim)
+    else:
+        print('skip HDZero: no', REC)
+    if only == 'hdzero':
+        pass
+    elif os.path.exists(os.path.join(AREC, 'ab-still.cs16')):
+        analog(sim)
+    else:
+        print('skip analog: no', AREC)
 
 
 if __name__ == '__main__':

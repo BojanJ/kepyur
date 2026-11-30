@@ -4,7 +4,7 @@
 A case whose recording is absent is skipped and says so."""
 import os, re, subprocess, sys, tempfile
 
-SPIKE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "spike")
+SPIKE = os.environ.get("KEPYUR_HDZ_SPIKE") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "kepyur-hd", "spike")
 rec = lambda name: os.path.join(SPIKE, "rec", name + ".cs16")
 R1 = ["--offset", "-1.98e6"]
 R2 = ["--offset", "0"]

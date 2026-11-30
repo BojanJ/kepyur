@@ -1,10 +1,10 @@
-// A stand-in for wsdr::Receiver that plays a recording back as a live, tunable 8812BU (hdz_sim only).
+// A stand-in for wsdr::Receiver that plays a recording back as a live, tunable 8812BU (kp_sim only).
 // The recording's VTX stays at its real frequency: tuning elsewhere moves it in the band, and a step far
 // from it shows only noise. Bank pacing is real time. If the recording has a twin NAME-b.cs16 (the adapter's second
-// antenna), that is played as path B of each word and the adapter has two paths. Env: HDZ_SIM_FILE (.cs16, 40 MS/s), HDZ_SIM_CENTRE (Hz, the
-// recording's hardware centre; default 5660e6, R1 as spike/rec records it), HDZ_SIM_JAM_S (seconds after the first
+// antenna), that is played as path B of each word and the adapter has two paths. Env: KP_SIM_FILE (.cs16, 40 MS/s), KP_SIM_CENTRE (Hz, the
+// recording's hardware centre; default 5770e6), KP_SIM_JAM_S (seconds after the first
 // start at which the stream jams as the chip's send path does on a Quest 3S: no more banks, restarts that fail,
-// then Error; a new open() streams again), HDZ_SIM_JAM_OPENS (that many opens after the jam jam at once too).
+// then Error; a new open() streams again), KP_SIM_JAM_OPENS (that many opens after the jam jam at once too).
 #include <chrono>
 #include <cmath>
 #include <complex>
@@ -37,11 +37,11 @@ struct Sim {
   std::vector<int16_t> rec;  // I,Q (value << 4)
   std::vector<int16_t> rec_b;  // the second antenna's, the same length, or empty
   size_t pos = 0;
-  double rec_centre = 5660e6;
+  double rec_centre = 5770e6;
 };
 Sim *g_sim = nullptr;
-bool g_jammed = false;  // HDZ_SIM_JAM_S has happened
-int g_jam_opens = std::getenv("HDZ_SIM_JAM_OPENS") ? std::atoi(std::getenv("HDZ_SIM_JAM_OPENS")) : 0;  // still to jam
+bool g_jammed = false;  // KP_SIM_JAM_S has happened
+int g_jam_opens = std::getenv("KP_SIM_JAM_OPENS") ? std::atoi(std::getenv("KP_SIM_JAM_OPENS")) : 0;  // still to jam
 }  // namespace
 
 Receiver::Receiver(Logger_t log) : _log(std::move(log)) {}
@@ -59,8 +59,8 @@ void Receiver::open(uint16_t pid, const RxSettings &initial, int, const std::str
     std::lock_guard<std::mutex> l(_m);
     _st = {};
   }
-  const char *f = std::getenv("HDZ_SIM_FILE");
-  if (!f) throw std::runtime_error("HDZ_SIM_FILE not set");
+  const char *f = std::getenv("KP_SIM_FILE");
+  if (!f) throw std::runtime_error("KP_SIM_FILE not set");
   FILE *fp = std::fopen(f, "rb");
   if (!fp) throw std::runtime_error(std::string("cannot open ") + f);
   g_sim = new Sim;
@@ -77,11 +77,11 @@ void Receiver::open(uint16_t pid, const RxSettings &initial, int, const std::str
     if (std::fread(g_sim->rec_b.data(), 2, g_sim->rec_b.size(), fb) != g_sim->rec_b.size()) g_sim->rec_b.clear();
     std::fclose(fb);
   }
-  if (const char *c = std::getenv("HDZ_SIM_CENTRE")) g_sim->rec_centre = std::atof(c);
+  if (const char *c = std::getenv("KP_SIM_CENTRE")) g_sim->rec_centre = std::atof(c);
   _set = initial;
   _caps = {};
   _caps.pid = pid;
-  _caps.superspeed = std::getenv("HDZ_SIM_USB2") == nullptr;
+  _caps.superspeed = std::getenv("KP_SIM_USB2") == nullptr;
   _caps.chip = "SIM (recording)";
   _caps.min_rate_sel = _caps.superspeed ? 1 : 4;
   _caps.paths = g_sim->rec_b.empty() ? 1 : 2;
@@ -143,7 +143,7 @@ void Receiver::worker() {
   RxSettings s;
   BankMeta m;
   bool first = true;
-  const char *jam = std::getenv("HDZ_SIM_JAM_S");
+  const char *jam = std::getenv("KP_SIM_JAM_S");
   const bool again = g_jammed && g_jam_opens > 0;  // this open jams before its first bank
   const auto t_jam = std::chrono::steady_clock::now() + std::chrono::duration<double>(jam && !again ? std::atof(jam) : 0);
   while (_active) {
