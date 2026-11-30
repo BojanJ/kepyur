@@ -28,7 +28,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # devourer only: its own submodules are vendor driver trees the build does not use
       - name: Submodules
@@ -36,13 +36,13 @@ jobs:
           git submodule update --init third_party/libusb third_party/wifi-sdr
           git -C third_party/wifi-sdr submodule update --init external/devourer
 
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@v32
       # the Nix store between runs: the mipsel cross binutils are not in cache.nixos.org (built from source)
       - uses: DeterminateSystems/magic-nix-cache-action@v15
         with:
           use-flakehub: false
       # emscripten's system libraries (libc, libc++ with threads, wasm exceptions, SIMD), built on first use
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: build/web/emcache
           key: emcache-${{ hashFiles('shell.nix', 'web/CMakeLists.txt') }}
@@ -51,7 +51,7 @@ jobs:
       - name: Build
         run: nix-shell --arg web true --run scripts/build-web.sh
 
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: build/web/site
 
@@ -63,4 +63,4 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5

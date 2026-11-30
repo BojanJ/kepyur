@@ -14,7 +14,7 @@ jobs:
   apk:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Check the version and the notes
         run: |
@@ -30,13 +30,13 @@ jobs:
           git submodule update --init third_party/libusb third_party/wifi-sdr
           git -C third_party/wifi-sdr submodule update --init external/devourer
 
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@v32
       # the Nix store between runs: the mipsel cross binutils are not in cache.nixos.org (built from source)
       - uses: DeterminateSystems/magic-nix-cache-action@v15
         with:
           use-flakehub: false
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.gradle/caches
