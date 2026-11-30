@@ -202,15 +202,15 @@ class SignalTest {
         assertEquals(Tone.NONE, v.left); assertEquals(Tone.CAUTION, v.right)
     }
 
-    @Test fun idle_without_panel_shows_find_video() {
-        assertEquals(Sheet.FIND_VIDEO, sheetFor(AppState.RUNNING, "idle", false, false))
-        assertEquals(Sheet.NONE, sheetFor(AppState.RUNNING, "idle", true, false))
-        assertEquals(Sheet.NONE, sheetFor(AppState.RUNNING, "watch", false, false))
+    @Test fun idle_holds_the_panel_open() {
+        assertEquals(Sheet.PANEL, sheetFor(AppState.RUNNING, "idle", false))
+        assertEquals(Sheet.NONE, sheetFor(AppState.RUNNING, "watch", false))
+        assertEquals(Sheet.NONE, sheetFor(AppState.RUNNING, "scan", false))
     }
 
     @Test fun unplugged_while_flying_keeps_video_view() {
-        assertEquals(Sheet.NONE, sheetFor(AppState.NO_ADAPTER, "watch", false, true))
-        assertEquals(Sheet.STATUS_CARD, sheetFor(AppState.NO_ADAPTER, "idle", false, false))
-        assertEquals(Sheet.STATUS_CARD, sheetFor(AppState.SWITCHING, "watch", false, true))
+        assertEquals(Sheet.NONE, sheetFor(AppState.NO_ADAPTER, "watch", true))
+        assertEquals(Sheet.STATUS_CARD, sheetFor(AppState.NO_ADAPTER, "idle", false))
+        assertEquals(Sheet.STATUS_CARD, sheetFor(AppState.SWITCHING, "watch", true))
     }
 }

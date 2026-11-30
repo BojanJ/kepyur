@@ -39,10 +39,10 @@ import kotlin.math.abs
 
 /**
  * kepyur: one screen. The 4:3 video fills it; over it, signal edges, static, a status pill and the readout.
- * Start-up and errors show a status card; an idle radio shows Find your video (scan or tune by hand); the
- * channel panel docks on the right while scanning and slides away on a pick. A tap on the picture reveals
+ * Start-up and errors show a status card. The channel panel docks on the right: held open while nothing is
+ * watched (Last used, Scan, Tune manually, Settings), and it slides away on a pick. A tap on the picture reveals
  * Tune / Stats / Settings; a swipe in from the right edge brings the panel back. Unplugging while watching
- * keeps the video view (static, red edges, "Adapter unplugged"); a replug returns to the last channel.
+ * keeps the video view (last frame, red edges, "Adapter unplugged"); a replug returns to the last channel.
  *
  * Test mode (for the first hardware check):  adb shell am start -n com.kepyur.app/.MainActivity --es mode usbtest
  */
@@ -81,7 +81,7 @@ class MainActivity : Activity() {
     private var placement = Placement.LEFT_STACK
     private lateinit var card: StatusCard
     private lateinit var panel: ChannelPanel
-    private lateinit var findVideo: FindVideoSheet
+    private var panelHeld = false   // the panel is the start screen (nothing watched): it can't be closed
     private var panelShown = false
     private var started = false
     private var flying = false   // watching, until the user leaves the video or the activity stops
@@ -258,7 +258,7 @@ class MainActivity : Activity() {
                     else -> {
                         setState(AppState.RUNNING)
                         startWork()
-                        // a replug mid-flight: back to the channel, not Find your video
+                        // a replug mid-flight: back to the channel, not the start panel
                         if (flying && mode != "usbtest") prefs.last?.let { pick(it) }
                     }
                 }
@@ -272,7 +272,7 @@ class MainActivity : Activity() {
             testPlan.add(1 to 60.0)   // 40 MS/s for 60 s
             testPlan.add(2 to 60.0)   // 20 MS/s for 60 s
             nextTest()
-        }   // otherwise Find your video (sheetFor) offers the scan
+        }   // otherwise the channel panel (sheetFor) offers the scan
     }
 
     private fun nextTest() {
@@ -335,7 +335,7 @@ class MainActivity : Activity() {
     // every tune restarts the tracker's "tuning" and "back" timers
     private fun watch(hz: Double, kind: Int) { endTest(); tracker.tuned(SystemClock.elapsedRealtime()); Native.watch(hz, kind) }
 
-    // a USB test cut short (unplug, a scan or watch): not rerun on the next open, Find your video back
+    // a USB test cut short (unplug, a scan or watch): not rerun on the next open, the start panel back
     private fun endTest() {
         if (mode != "usbtest") return
         Native.log("usbtest: interrupted")
@@ -351,7 +351,7 @@ class MainActivity : Activity() {
         showPanel(false)
     }
 
-    // no preference: from Find your video nothing is watched; on Rescan the radio keeps what is watched
+    // no preference: from the start panel nothing is watched; on Rescan the radio keeps what is watched
     private fun scanFor(segment: Int) {
         if (state != AppState.RUNNING) return
         panel.segment = segment
@@ -371,7 +371,7 @@ class MainActivity : Activity() {
             { picked -> closeTune(); pick(picked) },
             { closeTune(); showPanel(true) })   // back: the channel list, as it was
         tune = t
-        // above the video, Find your video and the panel; the status card stays on top
+        // above the video and the panel; the status card stays on top
         root.addView(t, root.indexOfChild(card), FrameLayout.LayoutParams(-1, -1))
     }
 
@@ -430,17 +430,18 @@ class MainActivity : Activity() {
         placeControls(letterboxDp)
         stripes.show(v.left, v.right, v.pulse)
         staticView.running = v.showStatic
-        // the usb test runs idle: no Find your video over it
-        val sheet = if (testRunning) Sheet.NONE else sheetFor(state, m, panelShown, flying)
-        if (m == "watch") { if (started) flying = true } else if (sheet == Sheet.FIND_VIDEO) flying = false
-        if (sheet != Sheet.FIND_VIDEO) findVideo.visibility = View.GONE
-        else if (findVideo.visibility != View.VISIBLE) findVideo.show(prefs.last, channels)
-        chrome.show(if (sheet == Sheet.FIND_VIDEO) null else v.pill, v.stutterMs)   // the canvas draws no pill under the sheet
+        // the usb test runs idle: the panel stays out of its way
+        val sheet = if (testRunning) Sheet.NONE else sheetFor(state, m, flying)
+        if (m == "watch") { if (started) flying = true } else if (sheet == Sheet.PANEL) flying = false
+        panelHeld = sheet == Sheet.PANEL
+        panel.closable = !panelHeld
+        if (panelHeld && !panelShown) showPanel(true)
+        chrome.show(v.pill, v.stutterMs)
         // test sequencing
         if (testRunning && m == "idle") {
             s.optJSONObject("test")?.let { if (it.optBoolean("done")) { testResults.add(it.toString()); nextTest() } }
         }
-        panel.render(rs, watching, channels)
+        panel.render(rs, watching, channels, prefs.last)
     }
 
     // ---------------------------------------------------------------------------------------- UI
@@ -521,14 +522,12 @@ class MainActivity : Activity() {
         }
         root.addView(stats, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply { setMargins(dpi(14f), dpi(14f), 0, 0) })
         // under the controls, so Tune, Stats and Settings stay reachable while it is up
-        findVideo = FindVideoSheet(this, { scanFor(it) }, { openTune() }, { pick(it) })
-        root.addView(findVideo, FrameLayout.LayoutParams(-1, -1))
         controls = Controls(this, { showPanel(true) }, { statsOn = !statsOn; controls.setStats(statsOn) }, { openSettings() })
         root.addView(controls, FrameLayout.LayoutParams(-2, -2))
 
         // width 0 until the first layout sizes it, so it never flashes in
         panel = ChannelPanel(this, { p -> pick(Tuned(p.mhz * 1e6, p.kind)) }, { scanFor(it) }, { Native.stopScan() },
-            { openTune() }, { showPanel(false) })
+            { openTune() }, { showPanel(false) }, { pick(it) }, { openSettings() })
         root.addView(panel, FrameLayout.LayoutParams(0, -1, Gravity.END))
 
         // tap: hide the list; swipe in from the right edge: show the list
@@ -540,7 +539,7 @@ class MainActivity : Activity() {
                     val dx = e.x - downX; val dy = e.y - downY
                     if (downX > v.width - dp(48f) && dx < -dp(60f) && abs(dy) < abs(dx)) { if (state == AppState.RUNNING) showPanel(true) }
                     else if (abs(dx) < dp(10f) && abs(dy) < dp(10f)) {
-                        if (state == AppState.RUNNING) { if (panelShown) showPanel(false) else controls.reveal() }
+                        if (state == AppState.RUNNING) { if (!panelShown) controls.reveal() else if (!panelHeld) showPanel(false) }
                     }
                 }
             }
@@ -564,7 +563,7 @@ class MainActivity : Activity() {
         when {
             settings != null -> closeSettings()
             tune != null -> { closeTune(); showPanel(true) }
-            panelShown -> showPanel(false)
+            panelShown && !panelHeld -> showPanel(false)
             else -> @Suppress("DEPRECATION") super.onBackPressed()
         }
     }

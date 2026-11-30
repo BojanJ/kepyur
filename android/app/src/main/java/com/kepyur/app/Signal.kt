@@ -106,12 +106,12 @@ class SignalTracker {
 }
 
 enum class AppState { NO_ADAPTER, PERMISSION, SWITCHING, OPENING, RUNNING, USB2, ERROR }
-enum class Sheet { STATUS_CARD, FIND_VIDEO, NONE }
+enum class Sheet { STATUS_CARD, PANEL, NONE }   // PANEL: the channel panel held open as the start screen
 
 // Unplugged mid-flight keeps the video view (last frame, red edges, pill) instead of the start-up card.
-fun sheetFor(state: AppState, mode: String, panelOpen: Boolean, flying: Boolean): Sheet = when {
+fun sheetFor(state: AppState, mode: String, flying: Boolean): Sheet = when {
     state == AppState.NO_ADAPTER && flying -> Sheet.NONE
     state != AppState.RUNNING -> Sheet.STATUS_CARD
-    mode == "idle" && !panelOpen -> Sheet.FIND_VIDEO
+    mode == "idle" -> Sheet.PANEL
     else -> Sheet.NONE
 }
