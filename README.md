@@ -76,4 +76,7 @@ which turn the adapter's Wi-Fi chip into a software-defined radio.
 
 ## License
 
-GPL-2.0 (wifi-sdr is GPL-2.0-only).
+GPL-2.0 (wifi-sdr is GPL-2.0-only): see [LICENSE](LICENSE). The fonts included from other projects are listed
+with their licenses in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+Kepyur is an independent project, not affiliated with or endorsed by HDZero, Divimath, TP-Link or Meta.
