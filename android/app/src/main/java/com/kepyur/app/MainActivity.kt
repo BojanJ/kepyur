@@ -40,7 +40,7 @@ import kotlin.math.abs
 /**
  * kepyur: one screen. The 4:3 video fills it; over it, signal edges, static, a status pill and the readout.
  * Start-up and errors show a status card. The channel panel docks on the right: held open while nothing is
- * watched (Last used, Scan, Tune manually, Settings), and it slides away on a pick. A tap on the picture reveals
+ * watched (Last used, Scan, Tune manually, Settings), and it slides away on a pick. A tap on the picture shows or hides
  * Tune / Stats / Settings; a swipe in from the right edge brings the panel back. Unplugging while watching
  * keeps the video view (last frame, red edges, "Adapter unplugged"); a replug returns to the last channel.
  *
@@ -540,7 +540,7 @@ open class MainActivity : Activity() {
                     val dx = e.x - downX; val dy = e.y - downY
                     if (downX > v.width - dp(48f) && dx < -dp(60f) && abs(dy) < abs(dx)) { if (state == AppState.RUNNING) showPanel(true) }
                     else if (abs(dx) < dp(10f) && abs(dy) < dp(10f)) {
-                        if (state == AppState.RUNNING) { if (!panelShown) controls.reveal() else if (!panelHeld) showPanel(false) }
+                        if (state == AppState.RUNNING) { if (!panelShown) controls.toggle() else if (!panelHeld) showPanel(false) }
                     }
                 }
             }

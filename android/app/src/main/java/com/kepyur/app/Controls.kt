@@ -8,13 +8,15 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 
-/** Tune / Stats / Settings, shown by a tap on the picture: fade in, stay 4 s (restarted by reveal), fade out. */
+/** Tune / Stats / Settings, shown by a tap on the picture: fade in, stay 4 s (restarted by reveal), fade out;
+ *  a second tap fades them out at once. */
 class Controls(ctx: Context, private val onTune: () -> Unit, private val onStats: () -> Unit,
                private val onSettings: () -> Unit) : LinearLayout(ctx) {
     private val channel = TextView(ctx).apply {
         typeface = Fonts.mono(ctx, 600); setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f); setTextColor(K.TEXT); maxLines = 1
     }
-    private val away = Runnable { animate().alpha(0f).setDuration(dur(300)).withEndAction { visibility = GONE }.start() }
+    private var up = false   // shown and not fading out
+    private val away = Runnable { up = false; animate().alpha(0f).setDuration(dur(300)).withEndAction { visibility = GONE }.start() }
 
     private lateinit var statsIcon: ImageView
 
@@ -60,14 +62,18 @@ class Controls(ctx: Context, private val onTune: () -> Unit, private val onStats
 
     fun setChannel(name: String) { if (channel.text != name) channel.text = name }
 
+    /** A tap on the picture: up if they are not, away at once if they are. */
+    fun toggle() { if (up) { removeCallbacks(away); away.run() } else reveal() }
+
     fun reveal() {
         removeCallbacks(away)
         animate().cancel()
+        up = true
         if (visibility != VISIBLE) { alpha = 0f; visibility = VISIBLE }
         animate().alpha(1f).setDuration(dur(150)).start()
         postDelayed(away, 4000)
     }
 
     /** Gone at once (the channel panel is opening). */
-    fun hide() { removeCallbacks(away); animate().cancel(); alpha = 0f; visibility = GONE }
+    fun hide() { removeCallbacks(away); animate().cancel(); up = false; alpha = 0f; visibility = GONE }
 }
