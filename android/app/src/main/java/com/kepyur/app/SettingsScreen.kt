@@ -11,7 +11,7 @@ import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 
-/** Full-screen sheet: Video, Telemetry, (Quest view, with [quest]), About. Changes apply and save at once; [onChanged] gets the pref's key. */
+/** Full-screen sheet: Video, Link status, (Quest view, with [quest]), About. Changes apply and save at once; [onChanged] gets the pref's key. */
 class SettingsScreen(ctx: Context, private val prefs: Prefs, version: String, private val adapter: () -> String,
                      private val onChanged: (key: String) -> Unit, private val onUsbTest: () -> Unit,
                      onBack: () -> Unit, quest: QuestOptions? = null) : LinearLayout(ctx) {
@@ -46,13 +46,13 @@ class SettingsScreen(ctx: Context, private val prefs: Prefs, version: String, pr
 
         val body = LinearLayout(ctx)
         val navCol = LinearLayout(ctx).apply { orientation = VERTICAL; setPadding(0, d(8f), 0, 0) }
-        listOfNotNull("Video", "Telemetry", quest?.let { "Quest view" }, "About").forEachIndexed { i, t -> navCol.addView(navItem(i, t), LayoutParams(-1, d(48f))) }
+        listOfNotNull("Video", "Link status", quest?.let { "Quest view" }, "About").forEachIndexed { i, t -> navCol.addView(navItem(i, t), LayoutParams(-1, d(48f))) }
         body.addView(navCol, LayoutParams(d(188f), -1))
         body.addView(View(ctx).apply { setBackgroundColor(K.LINE) }, LayoutParams(1, -1))
         body.addView(scroll, LayoutParams(0, -1, 1f))
         addView(body, LayoutParams(-1, 0, 1f))
 
-        sections.add(video()); sections.add(telemetry()); quest?.let { sections.add(questView(it)) }; sections.add(about(version))
+        sections.add(video()); sections.add(linkStatus()); quest?.let { sections.add(questView(it)) }; sections.add(about(version))
         show(0)
     }
 
@@ -139,9 +139,9 @@ class SettingsScreen(ctx: Context, private val prefs: Prefs, version: String, pr
             LayoutParams(-2, -2).apply { topMargin = d(12f) })
     }
 
-    private fun telemetry() = page("Telemetry", "Channel · frequency, signal A and B, FPS and latency.").apply {
-        rowLine(row("Show readout", null, "Shown on the video view at all times.",
-            toggle("Show readout", prefs.readout, "readout") { prefs.readout = it }))
+    private fun linkStatus() = page("Link status", "Channel · frequency, signal A and B, FPS and latency.").apply {
+        rowLine(row("Show on video", null, "Shown on the video view at all times.",
+            toggle("Show link status on video", prefs.readout, "readout") { prefs.readout = it }))
         val keys = listOf("left", "right", "top", "bottom")
         val seg = Segmented(context, listOf("Left", "Right", "Top", "Bottom"), keys.indexOf(prefs.readoutPos).coerceAtLeast(0), 42f) {
             prefs.readoutPos = keys[it]; onChanged("readout_pos")
