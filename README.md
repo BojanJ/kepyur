@@ -74,7 +74,8 @@ git submodule update --init third_party/libusb third_party/wifi-sdr
 git -C third_party/wifi-sdr submodule update --init external/devourer
 nix-shell
 scripts/build-desktop.sh      # build/desktop/kp_replay, hdz_replay, kp_live, kp_sim
-scripts/build-android.sh      # android/app/build/outputs/apk/debug/app-debug.apk
+scripts/build-android.sh      # android/app/build/outputs/apk/phone/debug/app-phone-debug.apk
+scripts/build-android.sh quest  # the Quest build: .../apk/quest/debug/app-quest-debug.apk
 scripts/build-web.sh          # build/web/site; serve it with: node web/serve.mjs (http://localhost:8080)
 ```
 
@@ -93,6 +94,31 @@ scripts/phone.sh tune 5769 hdz   # watch a frequency as analog | hdz, found or n
 scripts/phone.sh logs NAME  # pull kepyur.log + logcat
 scripts/phone.sh record2    # while watching: record 5 s of both antennas into rec/ (see Two antennas)
 ```
+
+## On the Quest 3 / 3S
+
+The `quest` build is an immersive app: the picture is fixed to the head like goggles, the readout
+and edge warnings beside it, black around it or your room (Settings › Quest view › Passthrough).
+The channel list, manual tune and settings open in a Horizon window over the scene: pinch with the
+left hand, palm toward you, or press the left controller's ≡. Picking a channel closes it.
+
+```sh
+export KEPYUR_FLAVOR=quest ANDROID_SERIAL=QUEST_IP:5555   # phone.sh drives the Quest build
+scripts/phone.sh install
+scripts/phone.sh run        # and scan / tune / logs as on the phone
+```
+
+Settings › Quest view: Passthrough (off by default), Picture size 30-60° (default 40°), Distance
+0.5-5 m, Stats. Passthrough costs CPU: Horizon holds the CPU at 1.65 GHz (level 3) while it is on,
+the speed of a flat app; with it off, levels 4-5 (1.92-2.05 GHz) are allowed (`trade_cpu_for_gpu_amount`
+-1). The headset's refresh follows the video (60 fps: 120 Hz). The picture and the overlay are
+Android-surface layers the compositor reads itself (`native/quest/`, from kestrel-gnd).
+
+First run, Quest 3S, 2026-11-30, HDZero on two antennas: 60 fps, 120 Hz, about 13 ms. Open: the
+app does not ask for a CPU level yet, and with its own frames cheap Horizon moves the CPU between
+1.65 and 2.21 GHz; the dips to 1.65 GHz drop frames in the front end. Next: ask for
+`XR_EXT_performance_settings` CPU sustained-high at session start. (`debug.oculus.cpuLevel`, if set
+over adb, pins the CPU until a reboot and hides all of this.)
 
 ## Desktop bench
 
@@ -221,4 +247,4 @@ Measured on the PC (T3U Plus, R4 NTSC VTX, 2026-11-30; `scripts/antennas.sh`):
 On these adapters antenna B does not lead A (0.4 samples or less; `Combiner::kLeadNs`). The combiner costs
 half as much again as the demodulator (61 ms per second of IQ on a Ryzen 9 7900). Not yet measured on the phone.
 
-License: GPL-2.0 (wifi-sdr is GPL-2.0-only).
+License: GPL-2.0 (wifi-sdr is GPL-2.0-only). `native/quest/` comes from kestrel-gnd, by its author, licensed GPL-2.0 here.

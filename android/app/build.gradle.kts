@@ -50,6 +50,16 @@ android {
             signingConfig = signingConfigs.getByName("debug")
         }
     }
+    // phone: the app as it is; quest: the immersive Quest build (src/quest), same application ID
+    flavorDimensions += "device"
+    productFlavors {
+        create("phone") { dimension = "device" }
+        create("quest") {
+            dimension = "device"
+            externalNativeBuild { cmake { arguments += "-DKEPYUR_QUEST=ON" } }
+        }
+    }
+    buildFeatures { prefab = true }   // the OpenXR loader (quest)
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -58,6 +68,7 @@ android {
 }
 
 dependencies {
+    "questImplementation"("org.khronos.openxr:openxr_loader_for_android:1.1.63")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")  // android.jar's org.json is stubs in unit tests
 }

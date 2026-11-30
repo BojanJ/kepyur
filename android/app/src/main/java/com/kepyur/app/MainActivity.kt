@@ -46,13 +46,13 @@ import kotlin.math.abs
  *
  * Test mode (for the first hardware check):  adb shell am start -n com.kepyur.app/.MainActivity --es mode usbtest
  */
-class MainActivity : Activity() {
+open class MainActivity : Activity() {
     private val tag = "kepyur"
     private val ui = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
     private lateinit var usb: UsbManager
 
-    private var state = AppState.NO_ADAPTER
+    internal var state = AppState.NO_ADAPTER
     private var errorTitle = ""
     private var errorDetail = ""
     private var errorBody = ""
@@ -65,29 +65,28 @@ class MainActivity : Activity() {
     private val testResults = mutableListOf<String>()
 
     // views
-    private lateinit var root: FrameLayout
+    internal lateinit var root: FrameLayout
     private lateinit var videoFrame: AspectFrame
-    private lateinit var video: SurfaceView
     private lateinit var pictureLayer: FrameLayout   // one layer so the channel panel can slide the picture and its overlays together
     private lateinit var readout: Readout
     private lateinit var stats: TextView
     private lateinit var controls: Controls
-    private var statsOn = false   // not saved
+    internal var statsOn = false   // not saved
     private lateinit var stripes: EdgeStripes
     private lateinit var staticView: StaticView
     private lateinit var chrome: VideoChrome
     private val tracker = SignalTracker()
     private var lastWatchKey = ""
     private var placement = Placement.LEFT_STACK
-    private lateinit var card: StatusCard
-    private lateinit var panel: ChannelPanel
-    private var panelHeld = false   // the panel is the start screen (nothing watched): it can't be closed
-    private var panelShown = false
+    internal lateinit var card: StatusCard
+    internal lateinit var panel: ChannelPanel   // the Quest swaps in its window's
+    internal var panelHeld = false   // the panel is the start screen (nothing watched): it can't be closed
+    internal var panelShown = false
     private var started = false
     private var flying = false   // watching, until the user leaves the video or the activity stops
     private var lastJson = "{}"  // the last status, replayed while unplugged (the radio is closed)
     private val unplugged get() = flying && state == AppState.NO_ADAPTER
-    private val channels by lazy { parseChannels(Native.channels()) }
+    internal val channels by lazy { parseChannels(Native.channels()) }
     private val decel = DecelerateInterpolator()
     private val accel = AccelerateInterpolator()
     private var watchingHz = 0.0
@@ -211,7 +210,7 @@ class MainActivity : Activity() {
         (d.vendorId == 0x2357 && d.productId in setOf(0x0115, 0x012d, 0x0138)) ||
             (d.vendorId == 0x0bda && d.productId == 0xb812)
 
-    private fun connect() {
+    internal fun connect() {
         if (state == AppState.OPENING || state == AppState.RUNNING) return
         val d = usb.deviceList.values.firstOrNull { ours(it) }
         if (d == null) {
@@ -343,7 +342,7 @@ class MainActivity : Activity() {
     }
 
     // a row or Last used: the user's own choice
-    private fun pick(t: Tuned) {
+    internal fun pick(t: Tuned) {
         if (state != AppState.RUNNING) return
         watch(t.hz, t.kind)
         watchingHz = t.hz; watchingKind = t.kind
@@ -360,22 +359,24 @@ class MainActivity : Activity() {
         showPanel(true)
     }
 
-    private var tune: TuneScreen? = null
-    private var watched: Tuned? = null   // from the last status, for the tune screen's tuned cell
+    internal var tune: TuneScreen? = null
+    internal var watched: Tuned? = null   // from the last status, for the tune screen's tuned cell
 
-    private fun closeTune() { tune?.let { root.removeView(it) }; tune = null }
+    internal open fun closeTune() { tune?.let { root.removeView(it) }; tune = null }
 
-    private fun openTune() {
+    internal fun newTune(ctx: Context) = TuneScreen(ctx, channels, prefs.recent, watched,
+        { picked -> closeTune(); pick(picked) },
+        { closeTune(); showPanel(true) })   // back: the channel list, as it was
+
+    internal open fun openTune() {
         if (state != AppState.RUNNING || tune != null) return
-        val t = TuneScreen(this, channels, prefs.recent, watched,
-            { picked -> closeTune(); pick(picked) },
-            { closeTune(); showPanel(true) })   // back: the channel list, as it was
+        val t = newTune(this)
         tune = t
         // above the video and the panel; the status card stays on top
         root.addView(t, root.indexOfChild(card), FrameLayout.LayoutParams(-1, -1))
     }
 
-    private fun fail(title: String, body: String, detail: String) {
+    internal fun fail(title: String, body: String, detail: String) {
         errorTitle = title; errorDetail = detail; errorBody = body
         Native.log("error: $title: $detail")
         setState(AppState.ERROR)
@@ -442,7 +443,11 @@ class MainActivity : Activity() {
             s.optJSONObject("test")?.let { if (it.optBoolean("done")) { testResults.add(it.toString()); nextTest() } }
         }
         panel.render(rs, watching, channels, prefs.last)
+        rendered(rs)
     }
+
+    /** The end of each status render. */
+    internal open fun rendered(rs: RadioStatus) {}
 
     // ---------------------------------------------------------------------------------------- UI
     private fun setState(s: AppState) {
@@ -453,51 +458,48 @@ class MainActivity : Activity() {
             card.visibility = View.VISIBLE
             staticView.running = false; stripes.show(Tone.NONE, Tone.NONE, false)   // nothing animates under the card
         }
-        val again = { primaryButton(this, "Try again", R.drawable.ic_refresh) { closeRadio(); state = AppState.NO_ADAPTER; connect() } }
+        val again = { c: Context -> primaryButton(c, "Try again", R.drawable.ic_refresh) { closeRadio(); state = AppState.NO_ADAPTER; connect() } }
         when (s) {
-            AppState.NO_ADAPTER -> card.show(R.drawable.ic_usb, Tone.TEXT, false, "Plug in the adapter",
-                "Connect the TP-Link Archer T4U v3 to your phone's USB-C port with a USB 3 OTG cable.", "Waiting for the adapter…", emptyList())
-            AppState.PERMISSION -> card.show(R.drawable.ic_permission, Tone.TEXT, false, "Allow Kepyur to use the adapter",
+            AppState.NO_ADAPTER -> showCard(CardSpec(R.drawable.ic_usb, Tone.TEXT, false, "Plug in the adapter",
+                "Connect the TP-Link Archer T4U v3 to your phone's USB-C port with a USB 3 OTG cable.", "Waiting for the adapter…", emptyList()))
+            AppState.PERMISSION -> showCard(CardSpec(R.drawable.ic_permission, Tone.TEXT, false, "Allow Kepyur to use the adapter",
                 "Android will ask for permission. Tap Allow, and tick \u201cAlways open Kepyur\u201d to skip this next time.", null,
-                listOf(primaryButton(this, "Ask again") { connect() }))
-            AppState.SWITCHING -> card.show(R.drawable.ic_usb, Tone.ACCENT, true, "Switching the adapter to USB 3…",
-                "The adapter disconnects and reconnects once. Leave it plugged in.", null, emptyList())
-            AppState.OPENING -> card.show(R.drawable.ic_pulse, Tone.ACCENT, true, "Starting the radio…",
-                "Setting the adapter up as a 5.8 GHz video receiver.", null, emptyList())
-            AppState.USB2 -> card.show(R.drawable.ic_warning, Tone.CAUTION, false, "The adapter is running at USB 2",
+                listOf({ c: Context -> primaryButton(c, "Ask again") { connect() } })))
+            AppState.SWITCHING -> showCard(CardSpec(R.drawable.ic_usb, Tone.ACCENT, true, "Switching the adapter to USB 3…",
+                "The adapter disconnects and reconnects once. Leave it plugged in.", null, emptyList()))
+            AppState.OPENING -> showCard(CardSpec(R.drawable.ic_pulse, Tone.ACCENT, true, "Starting the radio…",
+                "Setting the adapter up as a 5.8 GHz video receiver.", null, emptyList()))
+            AppState.USB2 -> showCard(CardSpec(R.drawable.ic_warning, Tone.CAUTION, false, "The adapter is running at USB 2",
                 "Video needs USB 3. Plug it into a USB-C port that supports USB 3, with a USB 3 OTG cable (look for the SS mark). Most charging cables and hubs are USB 2 only.",
-                null, listOf(again(), secondaryButton(this, "How to check your cable") { showCableHelp() }))
-            AppState.ERROR -> card.show(R.drawable.ic_warning, Tone.CRITICAL, false, errorTitle, errorBody, errorDetail,
-                listOf(again(), secondaryButton(this, "Copy details") { copyDetails() }))
+                null, listOf(again, { c: Context -> secondaryButton(c, "How to check your cable") { showCableHelp(c) } })))
+            AppState.ERROR -> showCard(CardSpec(R.drawable.ic_warning, Tone.CRITICAL, false, errorTitle, errorBody, errorDetail,
+                listOf(again, { c: Context -> secondaryButton(c, "Copy details") { copyDetails(c) } })))
             AppState.RUNNING -> {}
         }
     }
 
-    private fun showCableHelp() {
-        AlertDialog.Builder(this)
+    /** The status card; its buttons are made for the context they show in. */
+    internal open fun showCard(c: CardSpec) = card.show(c.icon, c.tone, c.ring, c.title, c.body, c.detail, c.buttons.map { it(this) })
+
+    internal fun showCableHelp(ctx: Context) {
+        AlertDialog.Builder(ctx)
             .setTitle("How to check your cable")
             .setMessage("USB 3 cables and ports are marked SS (a USB symbol with \u201cSS\u201d, often blue inside). Use a USB 3 OTG cable from the adapter straight into a phone USB-C port that supports USB 3. A charging cable, a USB 2 OTG adapter or a hub usually means USB 2.")
             .setPositiveButton("OK", null).show()
     }
 
-    private fun copyDetails() {
+    internal fun copyDetails(ctx: Context) {
         val log = getExternalFilesDir(null)!!.absolutePath + "/kepyur.log"
         (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager)
             .setPrimaryClip(ClipData.newPlainText("Kepyur details", "$errorTitle\n$errorDetail\nlog: $log"))
-        Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
+        Toast.makeText(ctx, "Copied", Toast.LENGTH_SHORT).show()
     }
 
     @SuppressLint("ClickableViewAccessibility")
     private fun buildUi() {
         root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         videoFrame = AspectFrame(this, 4f / 3f)
-        video = SurfaceView(this)
-        video.holder.addCallback(object : SurfaceHolder.Callback {
-            override fun surfaceCreated(h: SurfaceHolder) = Native.setSurface(h.surface)
-            override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, ht: Int) = Native.setSurface(h.surface)
-            override fun surfaceDestroyed(h: SurfaceHolder) = Native.setSurface(null)
-        })
-        videoFrame.addView(video, FrameLayout.LayoutParams(-1, -1))
+        videoFrame.addView(makeVideo(), FrameLayout.LayoutParams(-1, -1))
         pictureLayer = FrameLayout(this)
         pictureLayer.addView(videoFrame, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
         osd = OsdView(this, videoFrame)
@@ -526,8 +528,7 @@ class MainActivity : Activity() {
         root.addView(controls, FrameLayout.LayoutParams(-2, -2))
 
         // width 0 until the first layout sizes it, so it never flashes in
-        panel = ChannelPanel(this, { p -> pick(Tuned(p.mhz * 1e6, p.kind)) }, { scanFor(it) }, { Native.stopScan() },
-            { openTune() }, { showPanel(false) }, { pick(it) }, { openSettings() })
+        panel = newPanel(this)
         root.addView(panel, FrameLayout.LayoutParams(0, -1, Gravity.END))
 
         // tap: hide the list; swipe in from the right edge: show the list
@@ -548,13 +549,28 @@ class MainActivity : Activity() {
         card = StatusCard(this)
         root.addView(card, FrameLayout.LayoutParams(-1, -1))   // above everything, hidden while running
         root.addOnLayoutChangeListener { _, _, _, r, _, _, _, oldR, _ -> if (r != oldR) layoutPanel() }
-        setContentView(root)
+        showRoot(root)
         setState(AppState.NO_ADAPTER)
     }
 
-    private val prefs by lazy { Prefs(this) }
+    /** Where the screen goes: the activity's window here. */
+    internal open fun showRoot(root: FrameLayout) = setContentView(root)
 
-    private var settings: SettingsScreen? = null
+    /** The picture's view: a SurfaceView the radio draws into. */
+    internal open fun makeVideo(): View = SurfaceView(this).apply {
+        holder.addCallback(object : SurfaceHolder.Callback {
+            override fun surfaceCreated(h: SurfaceHolder) = Native.setSurface(h.surface)
+            override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, ht: Int) = Native.setSurface(h.surface)
+            override fun surfaceDestroyed(h: SurfaceHolder) = Native.setSurface(null)
+        })
+    }
+
+    internal fun newPanel(ctx: Context) = ChannelPanel(ctx, { p -> pick(Tuned(p.mhz * 1e6, p.kind)) }, { scanFor(it) }, { Native.stopScan() },
+        { openTune() }, { showPanel(false) }, { pick(it) }, { openSettings() })
+
+    internal val prefs by lazy { Prefs(this) }
+
+    internal var settings: SettingsScreen? = null
     private var lastRs: RadioStatus? = null
     private var testLine: String? = null
 
@@ -568,26 +584,38 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun closeSettings() { settings?.let { root.removeView(it) }; settings = null }
+    internal open fun closeSettings() { settings?.let { root.removeView(it) }; settings = null }
 
-    private fun openSettings() {
-        if (state != AppState.RUNNING || settings != null) return
+    internal fun newSettings(ctx: Context, quest: QuestOptions? = null): SettingsScreen {
         val version = packageManager.getPackageInfo(packageName, 0).versionName ?: ""
         val adapter = { lastRs?.let { "${it.chip.ifEmpty { "Adapter" }} \u00b7 USB ${if (it.usb3) 3 else 2}" } ?: "" }
-        val s = SettingsScreen(this, prefs, version, adapter, { key ->
-            when (key) {
-                "comb" -> { Native.setComb(prefs.comb); Native.log("settings: comb ${prefs.comb}") }
-                "antennas2" -> { Native.setAntennas(if (prefs.antennas2) 2 else 1); Native.log("settings: antennas2 ${prefs.antennas2}") }
-            }
-            // the decoder is rebuilt by a new watch; the readout follows prefs on the next poll
-            // (watchingHz outlives the watch: only a watch in the last status is rebuilt)
-            if ((key == "comb" || key == "antennas2") && lastRs?.watch != null && state == AppState.RUNNING) watch(watchingHz, watchingKind)
-        }, {
-            if (!testRunning) {   // a second tap before the next status would restart the plan
-                mode = "usbtest"; startWork()
-                settings?.refresh(true, "Starting\u2026")
-            }
-        }, { closeSettings() })
+        return SettingsScreen(ctx, prefs, version, adapter, { settingChanged(it) }, { startUsbTest() }, { settingsBack() }, quest)
+    }
+
+    internal open fun settingChanged(key: String) {
+        when (key) {
+            "comb" -> { Native.setComb(prefs.comb); Native.log("settings: comb ${prefs.comb}") }
+            "antennas2" -> { Native.setAntennas(if (prefs.antennas2) 2 else 1); Native.log("settings: antennas2 ${prefs.antennas2}") }
+        }
+        // the decoder is rebuilt by a new watch; the readout follows prefs on the next poll
+        // (watchingHz outlives the watch: only a watch in the last status is rebuilt)
+        if ((key == "comb" || key == "antennas2") && lastRs?.watch != null && state == AppState.RUNNING) watch(watchingHz, watchingKind)
+    }
+
+    /** Settings' Back. */
+    internal open fun settingsBack() = closeSettings()
+
+    internal fun startUsbTest() {
+        if (state != AppState.RUNNING) return   // the test needs the radio (the Quest's Settings opens without it)
+        if (!testRunning) {   // a second tap before the next status would restart the plan
+            mode = "usbtest"; startWork()
+            settings?.refresh(true, "Starting\u2026")
+        }
+    }
+
+    internal open fun openSettings() {
+        if (state != AppState.RUNNING || settings != null) return
+        val s = newSettings(this)
         settings = s
         s.refresh(true, testLine)
         root.addView(s, root.indexOfChild(card), FrameLayout.LayoutParams(-1, -1))   // above the sheets, under the status card
@@ -632,14 +660,14 @@ class MainActivity : Activity() {
     // the picture slides into its left letterbox so it sits flush with the screen edge, beside the panel
     private fun pictureShift() = -(root.width - videoFrame.width) / 2f
 
-    private fun layoutPanel() {
+    internal open fun layoutPanel() {
         val w = panelWidth()
         panel.layoutParams = (panel.layoutParams as FrameLayout.LayoutParams).apply { width = w }
         panel.translationX = if (panelShown) 0f else w.toFloat()
         pictureLayer.translationX = if (panelShown) pictureShift() else 0f
     }
 
-    private fun showPanel(show: Boolean) {
+    internal open fun showPanel(show: Boolean) {
         panelShown = show
         if (show) { controls.hide(); readout.visibility = View.GONE; stats.visibility = View.GONE }   // render brings them back
         val ms = dur(if (show) 240 else 200)
@@ -655,6 +683,10 @@ class MainActivity : Activity() {
         }
     }
 }
+
+/** A status card: what it says, and its buttons as factories (the Quest shows them in another window's context). */
+data class CardSpec(val icon: Int, val tone: Tone, val ring: Boolean, val title: String, val body: String, val detail: String?,
+                    val buttons: List<(Context) -> android.widget.Button>)
 
 /** Keeps its child at a fixed aspect ratio, as large as fits. */
 class AspectFrame(ctx: Context, private val aspect: Float) : FrameLayout(ctx) {

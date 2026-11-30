@@ -3,7 +3,7 @@
 #
 #   scripts/phone.sh pair IP:PAIRPORT CODE   once: Developer options > Wireless debugging > Pair with code
 #   scripts/phone.sh connect IP:PORT         each session (the port shown on the Wireless debugging screen)
-#   scripts/phone.sh install                 build + install the debug APK
+#   scripts/phone.sh install                 build + install the debug APK (KEPYUR_FLAVOR=quest: the Quest build)
 #   scripts/phone.sh usbtest                 40 MS/s 60 s + 20 MS/s 60 s stream test, then scan/watch; pulls logs
 #   scripts/phone.sh run                     start normally (scan, list, watch)
 #   scripts/phone.sh scan analog|hdz|both    while the app runs: scan for those systems
@@ -19,6 +19,9 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 PKG=com.kepyur.app
+# KEPYUR_FLAVOR=quest: the Quest build (its activity is QuestActivity)
+FLAVOR=${KEPYUR_FLAVOR:-phone}
+ACT=$([ "$FLAVOR" = quest ] && echo .QuestActivity || echo .MainActivity)
 APP_LOG=/sdcard/Android/data/$PKG/files/kepyur.log
 
 # Wireless debugging often lists the phone twice (mDNS name + ip:port): pick one unless ANDROID_SERIAL says
@@ -108,12 +111,12 @@ bench_hdz() {
 case "${1:-}" in
   pair) adb pair "$2" "$3" ;;
   connect) adb connect "$2"; adb devices ;;
-  install) "$ROOT/scripts/build-android.sh" && adb install -r "$ROOT/android/app/build/outputs/apk/debug/app-debug.apk" ;;
+  install) "$ROOT/scripts/build-android.sh" "$FLAVOR" && adb install -r "$ROOT/android/app/build/outputs/apk/$FLAVOR/debug/app-$FLAVOR-debug.apk" ;;
   usbtest)
     adb shell rm -f "$APP_LOG" || true
     adb logcat -c || true
     adb shell am force-stop $PKG
-    adb shell am start -n $PKG/.MainActivity --es mode usbtest
+    adb shell am start -n $PKG/$ACT --es mode usbtest
     echo "Running the USB test (~2.5 min). If the phone asks to allow kepyur to use the adapter, tap OK"
     echo "(tick 'always' if offered). Keep the VTX powered on R4 if you can: decoding starts after the test."
     for i in $(seq 1 40); do
@@ -126,18 +129,18 @@ case "${1:-}" in
     ;;
   run)
     adb shell am force-stop $PKG
-    adb shell am start -n $PKG/.MainActivity
+    adb shell am start -n $PKG/$ACT
     ;;
-  scan) adb shell am start -n $PKG/.MainActivity --es scan "${2:-both}" > /dev/null ;;
-  tune) adb shell am start -n $PKG/.MainActivity --ef watch "$2" --es kind "${3:-analog}" > /dev/null ;;
+  scan) adb shell am start -n $PKG/$ACT --es scan "${2:-both}" > /dev/null ;;
+  tune) adb shell am start -n $PKG/$ACT --ef watch "$2" --es kind "${3:-analog}" > /dev/null ;;
   logs) pull_logs "${2:-session}" ;;
   record2)
     secs=${2:-5}
     dir=/sdcard/Android/data/$PKG/files
-    adb shell am start -n $PKG/.MainActivity --ei antennas 2 > /dev/null
+    adb shell am start -n $PKG/$ACT --ei antennas 2 > /dev/null
     sleep 3  # the watch starts over with both antennas
     before=$(adb shell ls $dir | grep -c '^rec-.*\.json$' || true)
-    adb shell am start -n $PKG/.MainActivity --ef record "$secs" > /dev/null
+    adb shell am start -n $PKG/$ACT --ef record "$secs" > /dev/null
     echo "recording $secs s of both antennas (320 MB a second) ..."
     for i in $(seq 1 $((secs * 4 + 20))); do
       sleep 1

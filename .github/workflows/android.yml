@@ -42,13 +42,13 @@ jobs:
 
       # the toolchain (Android SDK/NDK, JDK, Gradle, CMake, mipsel binutils) comes from shell.nix
       - name: Build
-        run: nix-shell --run scripts/build-android.sh
+        run: nix-shell --run "scripts/build-android.sh phone"
 
       - name: Publish the main release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp android/app/build/outputs/apk/debug/app-debug.apk kepyur-main.apk
+          cp android/app/build/outputs/apk/phone/debug/app-phone-debug.apk kepyur-main.apk
           short=$(git rev-parse --short HEAD)
           {
             echo "Debug APK built from \`main\` at ${short}:"

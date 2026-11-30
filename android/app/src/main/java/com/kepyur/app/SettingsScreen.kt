@@ -1,18 +1,20 @@
 package com.kepyur.app
 
 import android.content.Context
+import android.content.res.ColorStateList
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 
-/** Full-screen sheet: Video, Telemetry, About. Changes apply and save at once; [onChanged] gets the pref's key. */
+/** Full-screen sheet: Video, Telemetry, (Quest view, with [quest]), About. Changes apply and save at once; [onChanged] gets the pref's key. */
 class SettingsScreen(ctx: Context, private val prefs: Prefs, version: String, private val adapter: () -> String,
                      private val onChanged: (key: String) -> Unit, private val onUsbTest: () -> Unit,
-                     onBack: () -> Unit) : LinearLayout(ctx) {
+                     onBack: () -> Unit, quest: QuestOptions? = null) : LinearLayout(ctx) {
     private val d = { v: Float -> ctx.dpi(v) }
     private val adapterText = label(ctx, adapter(), 13f, 400, K.TEXT2)
     private val ready = LinearLayout(ctx).apply {
@@ -44,13 +46,13 @@ class SettingsScreen(ctx: Context, private val prefs: Prefs, version: String, pr
 
         val body = LinearLayout(ctx)
         val navCol = LinearLayout(ctx).apply { orientation = VERTICAL; setPadding(0, d(8f), 0, 0) }
-        listOf("Video", "Telemetry", "About").forEachIndexed { i, t -> navCol.addView(navItem(i, t), LayoutParams(-1, d(48f))) }
+        listOfNotNull("Video", "Telemetry", quest?.let { "Quest view" }, "About").forEachIndexed { i, t -> navCol.addView(navItem(i, t), LayoutParams(-1, d(48f))) }
         body.addView(navCol, LayoutParams(d(188f), -1))
         body.addView(View(ctx).apply { setBackgroundColor(K.LINE) }, LayoutParams(1, -1))
         body.addView(scroll, LayoutParams(0, -1, 1f))
         addView(body, LayoutParams(-1, 0, 1f))
 
-        sections.add(video()); sections.add(telemetry()); sections.add(about(version))
+        sections.add(video()); sections.add(telemetry()); quest?.let { sections.add(questView(it)) }; sections.add(about(version))
         show(0)
     }
 
@@ -146,6 +148,49 @@ class SettingsScreen(ctx: Context, private val prefs: Prefs, version: String, pr
         }
         rowLine(row("Position", null, "Left and right sit in the black bars beside a 4:3 picture, stacked. Top and bottom run along the screen edge in one line.", null)
             .apply { addView(seg, LayoutParams(d(300f), -2).apply { marginStart = d(16f) }) })
+    }
+
+    private fun questView(q: QuestOptions) = page("Quest view", "Applies on Meta Quest only.").apply {
+        val pt = toggle("Passthrough", prefs.passthrough, "passthrough") { prefs.passthrough = it }
+        if (!q.passthroughAvailable) { pt.isEnabled = false; pt.alpha = 0.5f }
+        rowLine(row("Passthrough", tag("More CPU", R.drawable.ic_chip),
+            if (q.passthroughAvailable) "Your room around the picture instead of black. Holds the CPU to the speed of the flat app, so Diversity may drop frames with it on."
+            else "This headset has no passthrough.", pt))
+        sliderRow("Picture size", "How wide the picture is in your view, 30° to 60°. Smaller is easier on the eyes.",
+            SIZE_STEPS, sizeStep(prefs.pictureDeg), { "${sizeAt(it)}°" }) { prefs.pictureDeg = sizeAt(it); onChanged("picture_size") }
+        sliderRow("Distance", "How far the picture sits from your eyes.",
+            DISTANCE_STEPS, distanceStep(prefs.distanceCm), { "%.1f m".format(java.util.Locale.US, distanceAt(it) / 100f) }) {
+            prefs.distanceCm = distanceAt(it); onChanged("distance_cm")
+        }
+        rowLine(row("Stats", null, "Radio and decoder figures in the top-left corner. Not saved.",
+            Toggle(context, "Stats") { q.onStats(it) }.also { it.checked = q.statsOn }))
+    }
+
+    // A row with a slider across it, live while dragging: the picture changes as the thumb moves.
+    private fun LinearLayout.sliderRow(title: String, desc: String, steps: Int, at: Int, text: (Int) -> String, set: (Int) -> Unit) {
+        val value = label(context, text(at), 15f, 600, K.TEXT, mono = true).apply { gravity = Gravity.END }
+        val bar = SeekBar(context).apply {
+            max = steps
+            progress = at
+            contentDescription = title
+            progressTintList = ColorStateList.valueOf(K.ACCENT)
+            thumbTintList = ColorStateList.valueOf(K.ACCENT)
+            progressBackgroundTintList = ColorStateList.valueOf(K.BUTTON_LINE)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(b: SeekBar, p: Int, fromUser: Boolean) {
+                    if (fromUser) { value.text = text(p); set(p) }
+                }
+                override fun onStartTrackingTouch(b: SeekBar) {}
+                override fun onStopTrackingTouch(b: SeekBar) {}
+            })
+        }
+        val slider = LinearLayout(context).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(bar, LayoutParams(0, d(48f), 1f))
+            addView(value, LayoutParams(d(64f), -2))
+        }
+        rowLine(row(title, null, desc, null, slider))
+        slider.layoutParams = slider.layoutParams.apply { width = LayoutParams.MATCH_PARENT }   // row() wraps what goes below
     }
 
     private fun about(version: String) = page("About", null).apply {
