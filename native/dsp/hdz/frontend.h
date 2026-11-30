@@ -20,6 +20,8 @@ struct Status {
   double clock_ppm;   // the VTX's sample clock against ours
   double evm_db;      // constellation error, as ofdm.py prints it
   uint64_t frames, dropped;
+  float ant_snr_db[2];  // per antenna: channel power over the noise on the empty carriers (0: none yet, or unlocked)
+  int ants;             // 1 or 2: how many of ant_snr_db are set
 };
 
 // Seconds spent per stage (hdz_replay --bench).
@@ -129,7 +131,7 @@ class FrontEnd {
   float ph_votes_[4] = {};       // votes for the pilot cycle's offset
   std::vector<std::complex<double>> h2_sum_[2];
   std::vector<int> h2_cnt_;
-  float noise_[2] = {};          // power on the empty centre carriers, a running mean (two antennas only)
+  float noise_[2] = {};          // power on the empty centre carriers, a running mean
   std::vector<cf> fft_buf_, eq_;
   std::vector<float> fr_, fi_, tr_[2], ti_[2];  // one symbol, real and imaginary parts apart: before and after the FFT
   std::vector<float> cr_, ci_;            // a ramp of rotations
@@ -170,6 +172,7 @@ class FrontEnd {
   Profile prof_;
   std::atomic<uint64_t> frames_{0}, dropped_{0};  // atomic: the equalizer writes, the sync side reads
   std::atomic<double> evm_acc_{-1};               // < 0: none yet
+  std::atomic<float> signal_[2] = {};             // per antenna: the channel's mean power, running (<= 0: none yet)
 };
 
 }  // namespace hdz

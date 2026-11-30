@@ -126,6 +126,7 @@ void Radio::reset_hdz() {
 void Radio::begin_watch_hdz() {
   std::lock_guard<std::mutex> l(_m);
   _vstat = {};
+  _last_frame_ms = -1;
   _osd = {}, _osd_gen++;
   for (auto &v : _hlat) v = 0;
 }
@@ -560,6 +561,7 @@ void Radio::decode_hdz_loop() {
       }
       if (_live == static_cast<int>(Kind::Hdz)) _frames(Frame{rgbx.data(), hdz::W, hdz::H, nullptr});
       _decoded++;
+      _last_frame_ms = now_ms();
       const auto tb = Clock::now();
       for (int i = 0; i < 4; i++) lat_sum[i] += ms_between(ts[i], ts[i + 1]);
       lat_sum[4] += ms_between(ts[4], ta);
@@ -688,9 +690,15 @@ void Radio::status_hdz(std::ostream &o) {
     o << ",\"latency\":{\"usb_q\":" << _hlat[0] << ",\"resample\":" << _hlat[1] << ",\"front_end\":" << _hlat[2]
       << ",\"equalize\":" << _hlat[3] << ",\"decode_q\":" << _hlat[4] << ",\"decode\":" << _hlat[5]
       << ",\"frame\":" << _hlat[6] << ",\"display\":" << _display_ms.load() << ",\"total\":" << now_hdz().latency_ms << "}";
+  if (_mode == Mode::Watch && _vstat.ants > 0) {
+    o << ",\"ant_snr_db\":[" << _vstat.ant_snr_db[0];
+    if (_vstat.ants == 2) o << "," << _vstat.ant_snr_db[1];
+    o << "]";
+  }
   o << ",\"video\":{\"locked\":" << (_vstat.locked ? "true" : "false") << ",\"carrier_hz\":" << _vstat.carrier_hz
     << ",\"clock_ppm\":" << _vstat.clock_ppm << ",\"evm_db\":" << _vstat.evm_db << ",\"frames\":" << _vstat.frames
-    << ",\"dropped\":" << _vstat.dropped << ",\"fps\":" << _hfps << "}";
+    << ",\"dropped\":" << _vstat.dropped << ",\"fps\":" << _hfps << ",\"frame_age_ms\":"
+    << (_last_frame_ms < 0 ? -1 : now_ms() - _last_frame_ms) << "}";
   std::string fc;  // the flight controller's name as the VTX sends it ("BTFL"; ff ff ff ff without one): bytes off the air
   for (int i = 1; i < 5 && _osd.have_status; i++)
     if (_osd.status[i] > 0x20 && _osd.status[i] < 0x7f) fc += char(_osd.status[i]);

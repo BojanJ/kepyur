@@ -351,6 +351,7 @@ void FrontEnd::eq_apply(EqIn::Kind k) {
   for (Seen &s : seen_) s.in = nullptr;
   gain_ok_ = false;
   dl_.reset();
+  if (k == EqIn::Lock) signal_[0] = signal_[1] = 0;
 }
 
 void FrontEnd::unlock() {
@@ -483,14 +484,14 @@ void FrontEnd::track(const FrameFn &on_frame) {
     if (good)
       for (int x = 0; x < ants_; x++)
         for (int i = 0; i < 24; i++) pref_[x][i] += (ex[x][LAY.pil[i]] - pref_[x][i]) * (1.0f / 64);
-    // two antennas: what each one's noise is, for the equalizer's weights, from the carriers that carry nothing
-    if (ants_ == 2)
-      for (int x = 0; x < 2; x++) {
-        float pw = 0;
-        for (int i = 0; i < LAY.n_hole; i++) pw += std::norm(ex[x][bin(LAY.hole[i])]);
-        pw /= float(LAY.n_hole);
-        noise_[x] = noise_[x] < 0 ? pw : noise_[x] + (pw - noise_[x]) * (1.0f / 64);
-      }
+    // what each antenna's noise is, from the carriers that carry nothing: for the status, and with two antennas the
+    // equalizer's weights
+    for (int x = 0; x < ants_; x++) {
+      float pw = 0;
+      for (int i = 0; i < LAY.n_hole; i++) pw += std::norm(ex[x][bin(LAY.hole[i])]);
+      pw /= float(LAY.n_hole);
+      noise_[x] = noise_[x] < 0 ? pw : noise_[x] + (pw - noise_[x]) * (1.0f / 64);
+    }
 
     // the transmitter's centre sits one carrier above ours (ofdm.K), so the pilots turn by 2 pi x (window advance)
     // / N per symbol even with the carrier exact: only what is left over is a carrier error
@@ -644,6 +645,14 @@ bool FrontEnd::equalize_symbol(uint64_t s, const cf *band, int ph, const float *
     const cf h0 = cf(ur[dl_n], -ui[dl_n]) * (k0 * inv / (amp[dl_n] + 1e-30f)), h1 = cf(ur2[dl_n], -ui2[dl_n]) * (k1 * inv / (amp2[dl_n] + 1e-30f));
     for (int i = 0; i < 3; i++) dl[i] = band[bin(-9 - i) - b0] * h0 + sec->band[bin(-9 - i) - b0] * h1;
   }
+  if (fresh)  // each antenna's signal for the status: its channel's mean power over the comb carriers
+    for (int x = 0; x < (sec ? 2 : 1); x++) {
+      float p = 0;
+      for (int n = 0; n < 112; n++) p += gain_[x].amp[n] * gain_[x].amp[n];
+      p /= 112;
+      const float m = signal_[x];
+      signal_[x] = m <= 0 ? p : m + (p - m) * (1.0f / 64);
+    }
   pw /= LAY.n_scale;
   pow_avg_ = s == 0 ? pw : pow_avg_ + (pw - pow_avg_) / 64;
   // the scale, and the 180 degrees by the continual pilots' signs, below and above the centre: its sign per half
@@ -738,7 +747,12 @@ bool FrontEnd::equalize_symbol(uint64_t s, const cf *band, int ph, const float *
 
 Status FrontEnd::status() const {
   const double evm = evm_acc_;
-  return {locked_, offset_hz_ + cfo_ + SP, drift_ / T * 1e6, evm >= 0 ? 10 * std::log10(evm) : 0.0, frames_, dropped_};
+  Status st{locked_, offset_hz_ + cfo_ + SP, drift_ / T * 1e6, evm >= 0 ? 10 * std::log10(evm) : 0.0, frames_, dropped_, {}, ants_};
+  for (int x = 0; x < ants_; x++) {
+    const float sg = signal_[x], n = noise_[x];
+    st.ant_snr_db[x] = locked_ && sg > 0 && n > 0 ? 10 * std::log10(sg / n) : 0.0f;
+  }
+  return st;
 }
 
 }  // namespace hdz

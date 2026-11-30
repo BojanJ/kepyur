@@ -69,6 +69,8 @@ public:
   void watch(double hz, Kind kind);
   void stream_test(int rate_sel, double seconds);
   void idle();
+  // End a scan now: watch what it has found so far (as when it finishes), else idle. No-op outside a scan.
+  void stop_scan();
   // Debug, analog: the rate watch uses (1 = 40 MS/s, the default; 2 = 20 MS/s); takes effect on the next
   // watch(). Also clears a 20 MS/s fallback. HDZero is always watched at 40 MS/s.
   void set_watch_rate(int rate_sel);
@@ -379,6 +381,7 @@ private:
   std::deque<HFrame> _hdq;
   std::vector<std::vector<uint8_t>> _hdpool;
   std::atomic<uint64_t> _decoded{0};
+  std::atomic<int64_t> _last_frame_ms{-1};  // when the decoder last finished a frame; -1 before the first of a watch
   double _hdload = 0;  // under _m: the decode thread's share of time on frames (the helper is busy about as long)
   // latency, the last second's means (under _m): usb_q, resample, front_end, equalize, decode_q, decode, frame
   float _hlat[7] = {};

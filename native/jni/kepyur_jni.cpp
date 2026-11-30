@@ -195,6 +195,11 @@ JNIEXPORT void JNICALL Java_com_kepyur_app_Native_scan(JNIEnv *, jclass, jint sy
   if (g_radio && g_radio->is_open()) g_radio->scan(systems, prefer_hz, prefer_kind == 1 ? Kind::Hdz : Kind::Analog);
 }
 
+JNIEXPORT void JNICALL Java_com_kepyur_app_Native_stopScan(JNIEnv *, jclass) {
+  std::lock_guard<std::mutex> l(g_api);
+  if (g_radio && g_radio->is_open()) g_radio->stop_scan();
+}
+
 JNIEXPORT void JNICALL Java_com_kepyur_app_Native_watch(JNIEnv *, jclass, jdouble hz, jint kind) {
   std::lock_guard<std::mutex> l(g_api);
   if (g_radio && g_radio->is_open()) g_radio->watch(hz, kind == 1 ? Kind::Hdz : Kind::Analog);

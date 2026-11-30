@@ -33,6 +33,7 @@ int Radio::begin_watch_analog() {
   _watch_comb = _comb;  // a decoder rebuilt later in this watch (fallback, shift) keeps it
   for (auto &v : _lat) v = 0;
   _snr_db = -1;
+  _vstats = {}, _fps = 0;  // the last channel's lock until the new decoder's first second: not this one's
   return _fallback && _watch_rate == 1 ? 2 : _watch_rate;
 }
 

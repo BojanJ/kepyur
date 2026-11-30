@@ -9,6 +9,7 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..')
 REC = os.path.join(os.environ.get('KEPYUR_HDZ_SPIKE') or os.path.join(ROOT, '..', 'kepyur-hd', 'spike'), 'rec')
 AREC = os.environ.get('KEPYUR_REC') or os.path.join(ROOT, 'rec')
 FRAME = 960 * 720 * 4
+LINES = []  # every status line of the last run
 
 
 def run(sim, rec, args, seconds, **more_env):
@@ -31,6 +32,7 @@ def run(sim, rec, args, seconds, **more_env):
     rest, err = p.communicate(timeout=10)
     out += rest or b''
     lines = [l for l in err.decode(errors='replace').splitlines() if l.startswith('{')]
+    LINES[:] = [json.loads(l) for l in lines]
     if not lines:
         sys.exit('FAIL %s %s: no status line\n%s' % (rec, args, err.decode(errors='replace')[-2000:]))
     rate = (len(out) // FRAME - 1) / (t_last - t_first) if t_first and t_last > t_first else 0
@@ -62,7 +64,13 @@ def hdzero(sim):
     check(abs(lat['frame'] - 8.9) < 0.05 and abs(stages - lat['total']) < 0.01 and abs(w['latency_ms'] - lat['total']) < 0.01
           and lat['frame'] < lat['total'] < 60 and all(v >= 0 for v in lat.values()),
           'latency %.1f ms = %s' % (lat['total'], ' + '.join('%s %.1f' % kv for kv in lat.items() if kv[0] != 'total')), st)
+    check(len(st.get('ant_snr_db', [])) == 1 and 5 < st['ant_snr_db'][0] < 60, 'one antenna: signal %s dB' % st.get('ant_snr_db'), st)
 
+    st, _, _ = run(sim, 'r1-g12.cs16', ['--scan', 'both', '--stop-after', '1.5'], 6)
+    check(st['mode'] == 'watch' and st['watch_kind'] == 'hdzero' and st['watch_hz'] == 5658e6 and 'scan_step' not in st,
+          'scan stopped after 1.5 s (HDZero steps done): watches R1', st)
+    st, _, _ = run(sim, 'off-r1.cs16', ['--scan', 'hdz', '--stop-after', '0.2'], 4)
+    check(st['mode'] == 'idle' and not st['pilots'], 'scan stopped with nothing found: idle', st)
     st, _, _ = run(sim, 'off-r1.cs16', ['--scan', 'hdz'], 6)
     check(st['pilots'] == [] and st['mode'] == 'idle', 'off-r1 (VTX off) scan: nothing listed, idle', st)
 
@@ -82,13 +90,15 @@ def hdzero(sim):
               and st['restarts'] == 0, 'watch 5800 MHz (nothing there) as %s: watching, not locked' % kind, st)
 
     st, out, rate = run(sim, 'r1-g12.cs16', ['--watch', '5658', '--kind', 'hdz', '--frames'], 6)
-    check(len(out) % FRAME == 0 and len(out) // FRAME >= 100 and rate >= 50,
-          'watch R1: %d whole frames, %.1f a second once they come' % (len(out) // FRAME, rate), st)
+    check(len(out) % FRAME == 0 and len(out) // FRAME >= 100 and rate >= 50
+          and 0 <= st['video']['frame_age_ms'] < 100,
+          'watch R1: %d whole frames, %.1f a second once they come, last one %s ms ago'
+          % (len(out) // FRAME, rate, st['video'].get('frame_age_ms')), st)
 
     # the stream jams 3 s in (as on a Quest 3S): the radio reopens the adapter at the first failed restart
     st, out, _ = run(sim, 'r1-g12.cs16', ['--watch', '5658', '--kind', 'hdz', '--frames'], 10, KP_SIM_JAM_S='3')
     v = st['video']
-    check(st['reopens'] == 1 and st['rx_state'] == 'streaming' and v['locked'] and v['fps'] >= 50,
+    check(st['reopens'] == 1 and st['rx_state'] == 'streaming' and v['locked'] and v['fps'] >= 50 and 0 <= v['frame_age_ms'] < 100,
           'jam at 3 s: 1 reopen (%s), streaming and locked again, %.0f fps, %d frames'
           % (st['reopens'], v['fps'], len(out) // FRAME), st)
 
@@ -121,11 +131,14 @@ def hdzero(sim):
         check(st.get('antennas') == 2 and v['frames'] >= 360 and st.get('fe_dropped') == 0 and st['dropped'] == 0,
               'two antennas on R2: %d frames in 8 s, evm %.1f dB, front end dropped %s, usb %d'
               % (v['frames'], v['evm_db'], st.get('fe_dropped'), st['dropped']), st)
+        check(len(st.get('ant_snr_db', [])) == 2 and all(5 < v < 60 for v in st['ant_snr_db']),
+              'two antennas: signal %s dB' % st.get('ant_snr_db'), st)
         check(size[0] == size[1] == 4 * meta.get('samples', 0) > 0 and meta.get('antennas') == 2,
               'recorded both antennas: %s bytes, json %s' % (size, meta), st)
         st, _, _ = run(sim, two + '.cs16', ['--watch', '5695', '--kind', 'hdz', '--antennas', '1'], 8, KP_SIM_CENTRE='5695e6')
         check(st.get('antennas') == 1 and st['video']['frames'] < 60,
               'the same with one antenna: %d frames' % st['video']['frames'], st)
+        check(len(st.get('ant_snr_db', [])) == 1, 'one antenna: signal %s dB' % st.get('ant_snr_db'), st)
     else:
         print('skip two antennas: no', two)
     # an adapter (here: a recording) with one path, asked for two: one antenna, as ever
@@ -157,6 +170,13 @@ def analog(sim):
     st, _, _ = run(sim, '', ['--watch', '%.1f' % p[0]['mhz'], '--kind', 'analog', '--antennas', '2'], 6, **env)
     check(st['antennas'] == 2 and st['video']['locked'] and len(st.get('ant_snr_db', [])) == 2,
           'two antennas: locked, per-antenna SNR %s' % st.get('ant_snr_db'), st)
+    # a retune to nothing (5880 MHz: noise): its first status (~0.5 s in) is not the last channel's lock
+    st, _, _ = run(sim, '', ['--watch', '%.1f' % p[0]['mhz'], '--kind', 'analog', '--retune', '4.45', '5880'], 7, **env)
+    before = [s for s in LINES if s.get('watch', {}).get('mhz') != 5880]
+    after = [s for s in LINES if s.get('watch', {}).get('mhz') == 5880]
+    check(before and before[-1]['watch']['locked'] and after and not after[0]['watch']['locked']
+          and not after[0]['video']['locked'] and after[0]['watch']['fps'] == 0,
+          'retune from R4 to 5880 MHz: locked before, first status after not locked', after[0] if after else st)
 
 
 def main():

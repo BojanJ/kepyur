@@ -22,6 +22,8 @@ object Native {
      *  [preferHz] / [preferKind] if listed (0: what is being watched), else the best of this scan, else [preferHz]
      *  anyway, else idle. */
     @JvmStatic external fun scan(systems: Int, preferHz: Double, preferKind: Int)
+    /** End a scan now: watch what it has found so far, else idle. Does nothing outside a scan. */
+    @JvmStatic external fun stopScan()
     /** Tune to [hz] and decode it as [kind], whether or not a scan found anything there. */
     @JvmStatic external fun watch(hz: Double, kind: Int)
     /** The standard 5.8 GHz channels as JSON, [{"name":"R1","mhz":5658}, ...]: for tuning to one by name. */

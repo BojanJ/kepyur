@@ -277,6 +277,21 @@ void Radio::idle() {
   _mode_epoch++;
 }
 
+void Radio::stop_scan() {
+  std::lock_guard<std::mutex> l(_m);
+  if (_mode != Mode::Scan) return;
+  const Next n = next_watch(_pilots, _resume_hz, _resume_kind, _scan_t0_ms);
+  KP_LOGI("scan: stopped at step %zu of %zu, %zu pilot(s) listed", _step, _plan.size(), _pilots.size());
+  if (n.hz > 0) {
+    _watch_hz = n.hz;
+    _watch_kind = n.kind;
+    _mode = Mode::Watch;
+  } else {
+    _mode = Mode::Idle;
+  }
+  _mode_epoch++;  // (so a step still in flight leaves the result alone)
+}
+
 void Radio::set_watch_rate(int rate_sel) {
   std::lock_guard<std::mutex> l(_m);
   _watch_rate = rate_sel;
@@ -622,7 +637,8 @@ std::string Radio::status_json() {
   std::lock_guard<std::mutex> l(_m);
   static const char *modes[] = {"idle", "scan", "watch", "test"};
   [[maybe_unused]] const bool hd = KP_HDZ && _watch_kind == Kind::Hdz;
-  const char *usb = _fallback ? "fallback" : _faults.unstable(t) ? "unstable" : "ok";
+  // the fallback is analog's alone (an HDZero watch is always at 40 MS/s)
+  const char *usb = _fallback && _watch_kind == Kind::Analog ? "fallback" : _faults.unstable(t) ? "unstable" : "ok";
   o << "{\"open\":" << (_open ? "true" : "false") << ",\"usb3\":" << (_superspeed ? "true" : "false")
     << ",\"chip\":" << jstr(_chip) << ",\"rx_state\":" << jstr(wsdr::rx_state_name(rs.state))
     << ",\"rx_error\":" << jstr(rs.error) << ",\"last_fault\":" << jstr(rs.last_fault)

@@ -1,0 +1,177 @@
+package com.kepyur.app
+
+import android.content.Context
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+
+/** Full-screen sheet: Video, Telemetry, About. Changes apply and save at once; [onChanged] gets the pref's key. */
+class SettingsScreen(ctx: Context, private val prefs: Prefs, version: String, private val adapter: () -> String,
+                     private val onChanged: (key: String) -> Unit, private val onUsbTest: () -> Unit,
+                     onBack: () -> Unit) : LinearLayout(ctx) {
+    private val d = { v: Float -> ctx.dpi(v) }
+    private val adapterText = label(ctx, adapter(), 13f, 400, K.TEXT2)
+    private val ready = LinearLayout(ctx).apply {
+        gravity = Gravity.CENTER_VERTICAL; visibility = View.GONE
+        addView(ImageView(ctx).apply { setImageDrawable(ctx.getDrawable(R.drawable.ic_check)!!.mutate().apply { setTint(K.ACCENT) }) }, LayoutParams(d(18f), d(18f)))
+        addView(label(ctx, "Ready", 14f, 600, K.ACCENT), LayoutParams(-2, -2).apply { marginStart = d(6f) })
+    }
+    private val testText = label(ctx, "", 12f, 400, K.TEXT2, mono = true).apply { visibility = View.GONE; maxLines = 3 }
+    private val runTest = secondaryButton(ctx, "Run test") { onUsbTest() }
+    private val scroll = ScrollView(ctx)
+    private val nav = ArrayList<LinearLayout>()
+    private val sections = ArrayList<View>()
+
+    init {
+        orientation = VERTICAL
+        background = box(K.SURFACE, 0f, ctx)
+        isClickable = true   // taps must not reach the video underneath
+        val bar = LinearLayout(ctx).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(d(8f), 0, d(16f), 0) }
+        bar.addView(TextView(ctx).apply {
+            text = "Back"; typeface = Fonts.sans(ctx, 500); textSize = 14f; setTextColor(K.TEXT2)
+            gravity = Gravity.CENTER_VERTICAL; isClickable = true; isFocusable = true
+            setCompoundDrawablesWithIntrinsicBounds(ctx.getDrawable(R.drawable.ic_back)!!.mutate().apply { setTint(K.TEXT2) }, null, null, null)
+            setPadding(d(6f), 0, d(12f), 0)
+            setOnClickListener { onBack() }
+        }, LayoutParams(-2, d(48f)))
+        bar.addView(label(ctx, "Settings", 18f, 600, K.TEXT), LayoutParams(-2, -2).apply { marginStart = d(12f) })
+        addView(bar, LayoutParams(-1, d(60f)))
+        addView(View(ctx).apply { setBackgroundColor(K.LINE) }, LayoutParams(-1, 1))
+
+        val body = LinearLayout(ctx)
+        val navCol = LinearLayout(ctx).apply { orientation = VERTICAL; setPadding(0, d(8f), 0, 0) }
+        listOf("Video", "Telemetry", "About").forEachIndexed { i, t -> navCol.addView(navItem(i, t), LayoutParams(-1, d(48f))) }
+        body.addView(navCol, LayoutParams(d(188f), -1))
+        body.addView(View(ctx).apply { setBackgroundColor(K.LINE) }, LayoutParams(1, -1))
+        body.addView(scroll, LayoutParams(0, -1, 1f))
+        addView(body, LayoutParams(-1, 0, 1f))
+
+        sections.add(video()); sections.add(telemetry()); sections.add(about(version))
+        show(0)
+    }
+
+    private fun navItem(i: Int, t: String) = LinearLayout(context).apply {
+        isClickable = true; isFocusable = true
+        gravity = Gravity.CENTER_VERTICAL
+        contentDescription = t
+        addView(View(context), LayoutParams(d(3f), -1))
+        addView(label(context, t, 15f, 500, K.TEXT2), LayoutParams(-2, -2).apply { marginStart = d(12f) })
+        setOnClickListener { show(i) }
+        nav.add(this)
+    }
+
+    private fun show(i: Int) {
+        nav.forEachIndexed { n, v ->
+            val on = n == i
+            v.setBackgroundColor(if (on) 0xFF1A222A.toInt() else 0)
+            v.getChildAt(0).setBackgroundColor(if (on) K.ACCENT else 0)
+            (v.getChildAt(1) as TextView).apply { setTextColor(if (on) K.TEXT else K.TEXT2); typeface = Fonts.sans(context, if (on) 600 else 500) }
+            v.isSelected = on
+        }
+        scroll.removeAllViews()
+        scroll.addView(sections[i])
+        scroll.scrollTo(0, 0)
+    }
+
+    /** Called with each status: the adapter line, the Ready mark, and the USB test's progress (null when none runs). */
+    fun refresh(isReady: Boolean, test: String?) {
+        if (adapterText.text != adapter()) adapterText.text = adapter()
+        ready.visibility = if (isReady) View.VISIBLE else View.GONE
+        testText.visibility = if (test != null) View.VISIBLE else View.GONE
+        if (test != null && testText.text != test) testText.text = test
+        runTest.isEnabled = test == null
+        runTest.alpha = if (test == null) 1f else 0.5f
+    }
+
+    private fun page(title: String, sub: String?): LinearLayout = LinearLayout(context).apply {
+        orientation = VERTICAL
+        setPadding(d(24f), d(12f), d(24f), d(16f))
+        addView(label(context, title, 20f, 600, K.TEXT))
+        if (sub != null) addView(label(context, sub, 13f, 400, K.TEXT3).apply { maxLines = 2 }, LayoutParams(-2, -2).apply { topMargin = d(3f) })
+    }
+
+    private fun tag(text: String, icon: Int) = LinearLayout(context).apply {
+        gravity = Gravity.CENTER_VERTICAL
+        background = box(0, 6f, context, K.CAUTION)
+        setPadding(d(7f), 0, d(7f), 0)
+        addView(ImageView(context).apply { setImageDrawable(context.getDrawable(icon)!!.mutate().apply { setTint(K.CAUTION) }) }, LayoutParams(d(12f), d(12f)))
+        addView(label(context, text, 11f, 600, K.CAUTION, mono = true), LayoutParams(-2, -2).apply { marginStart = d(4f) })
+    }
+
+    /** Title (+ tag), explanation, and a control on the right. [below] goes under the explanation. */
+    private fun row(title: String, tagView: View?, desc: String, control: View?, below: View? = null) = LinearLayout(context).apply {
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(0, d(12f), 0, d(12f))
+        val col = LinearLayout(context).apply {
+            orientation = VERTICAL
+            val head = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
+            head.addView(label(context, title, 16f, 600, K.TEXT))
+            if (tagView != null) head.addView(tagView, LayoutParams(-2, d(22f)).apply { marginStart = d(8f) })
+            addView(head)
+            addView(desc.let { if (it.isEmpty()) View(context) else TextView(context).apply {
+                text = it; typeface = Fonts.sans(context, 400); setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f); setTextColor(K.TEXT2)
+                setLineSpacing(0f, 1.2f); setPadding(0, d(5f), 0, 0) } })
+            if (below != null) addView(below, LayoutParams(-2, -2).apply { topMargin = d(4f) })
+        }
+        addView(col, LayoutParams(0, -2, 1f))
+        if (control != null) addView(control, LayoutParams(-2, -2).apply { marginStart = d(16f) })
+    }
+
+    private fun line() = View(context).apply { setBackgroundColor(K.ROW_LINE) }
+    private fun LinearLayout.rowLine(r: View) { addView(r, LayoutParams(-1, -2)); addView(line(), LayoutParams(-1, 1)) }
+
+    private fun toggle(label: String, on: Boolean, key: String, set: (Boolean) -> Unit) =
+        Toggle(context, label) { set(it); onChanged(key) }.also { it.checked = on }
+
+    private fun video() = page("Video", "Settings that cost CPU or add latency say so.").apply {
+        val cpu = { tag("More CPU", R.drawable.ic_chip) }
+        rowLine(row("NTSC colour filter", cpu(), "Fewer rainbow fringes on fine detail and OSD text. NTSC cameras only. Uses more CPU.",
+            toggle("NTSC colour filter", prefs.comb, "comb") { prefs.comb = it }))
+        rowLine(row("Diversity", cpu(), "Receive on both antennas (A and B) and combine them: a steadier picture through fades. Uses more CPU.",
+            toggle("Diversity", prefs.antennas2, "antennas2") { prefs.antennas2 = it }))
+        addView(label(context, "If the readout shows dropped frames, turn these off first.", 13f, 400, K.TEXT3).apply { maxLines = 2 },
+            LayoutParams(-2, -2).apply { topMargin = d(12f) })
+    }
+
+    private fun telemetry() = page("Telemetry", "Channel · frequency, signal A and B, FPS and latency.").apply {
+        rowLine(row("Show readout", null, "Shown on the video view at all times.",
+            toggle("Show readout", prefs.readout, "readout") { prefs.readout = it }))
+        val keys = listOf("left", "right", "top", "bottom")
+        val seg = Segmented(context, listOf("Left", "Right", "Top", "Bottom"), keys.indexOf(prefs.readoutPos).coerceAtLeast(0), 42f) {
+            prefs.readoutPos = keys[it]; onChanged("readout_pos")
+        }
+        rowLine(row("Position", null, "Left and right sit in the black bars beside a 4:3 picture, stacked. Top and bottom run along the screen edge in one line.", null)
+            .apply { addView(seg, LayoutParams(d(300f), -2).apply { marginStart = d(16f) }) })
+    }
+
+    private fun about(version: String) = page("About", null).apply {
+        rowLine(row("Kepyur", null, "Version", label(context, version, 15f, 600, K.TEXT2, mono = true)))
+        rowLine(row("Adapter", null, "", ready, adapterText))
+        val devBody = LinearLayout(context).apply {
+            orientation = VERTICAL; visibility = View.GONE
+            background = box(0, 10f, context, K.BUTTON_LINE)
+            setPadding(d(14f), 0, d(14f), 0)
+            addView(row("USB test", tag("Stops video", R.drawable.ic_warning), "Measures adapter throughput for bug reports. For developers.",
+                runTest.apply { minHeight = d(48f); minimumHeight = d(48f); setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f) }, testText), LayoutParams(-1, -2))
+        }
+        val chevron = ImageView(context).apply { setImageDrawable(context.getDrawable(R.drawable.ic_back)!!.mutate().apply { setTint(K.TEXT2) }); rotation = 180f }
+        val dev = LinearLayout(context).apply {
+            gravity = Gravity.CENTER_VERTICAL; isClickable = true; isFocusable = true
+            contentDescription = "Developer tools, collapsed"
+            addView(chevron, LayoutParams(d(18f), d(18f)))
+            addView(label(context, "Developer tools", 14f, 600, K.TEXT2), LayoutParams(-2, -2).apply { marginStart = d(8f) })
+            setOnClickListener {
+                val open = devBody.visibility != View.VISIBLE
+                devBody.visibility = if (open) View.VISIBLE else View.GONE
+                chevron.rotation = if (open) -90f else 180f
+                contentDescription = "Developer tools, " + if (open) "expanded" else "collapsed"
+            }
+        }
+        addView(dev, LayoutParams(-1, d(52f)))
+        addView(devBody, LayoutParams(-1, -2))
+    }
+}
