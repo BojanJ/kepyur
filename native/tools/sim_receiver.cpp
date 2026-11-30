@@ -1,10 +1,10 @@
-// A stand-in for wsdr::Receiver that plays a recording back as a live, tunable 8812BU (kp_sim only).
+// A stand-in for wsdr::Receiver that plays a recording back as a live, tunable 8812BU (hdz_sim only).
 // The recording's VTX stays at its real frequency: tuning elsewhere moves it in the band, and a step far
 // from it shows only noise. Bank pacing is real time. If the recording has a twin NAME-b.cs16 (the adapter's second
-// antenna), that is played as path B of each word and the adapter has two paths. Env: KP_SIM_FILE (.cs16, 40 MS/s,
-// centre 5770 MHz, or KP_SIM_CENTRE in Hz), KP_SIM_JAM_S
-// (seconds after the first start at which the stream jams as the chip's send path does on a Quest 3S: no more
-// banks, restarts that fail, then Error; a new open() streams again).
+// antenna), that is played as path B of each word and the adapter has two paths. Env: HDZ_SIM_FILE (.cs16, 40 MS/s), HDZ_SIM_CENTRE (Hz, the
+// recording's hardware centre; default 5660e6, R1 as spike/rec records it), HDZ_SIM_JAM_S (seconds after the first
+// start at which the stream jams as the chip's send path does on a Quest 3S: no more banks, restarts that fail,
+// then Error; a new open() streams again), HDZ_SIM_JAM_OPENS (that many opens after the jam jam at once too).
 #include <chrono>
 #include <cmath>
 #include <complex>
@@ -37,9 +37,11 @@ struct Sim {
   std::vector<int16_t> rec;  // I,Q (value << 4)
   std::vector<int16_t> rec_b;  // the second antenna's, the same length, or empty
   size_t pos = 0;
-  double rec_centre = 5770e6;
+  double rec_centre = 5660e6;
 };
 Sim *g_sim = nullptr;
+bool g_jammed = false;  // HDZ_SIM_JAM_S has happened
+int g_jam_opens = std::getenv("HDZ_SIM_JAM_OPENS") ? std::atoi(std::getenv("HDZ_SIM_JAM_OPENS")) : 0;  // still to jam
 }  // namespace
 
 Receiver::Receiver(Logger_t log) : _log(std::move(log)) {}
@@ -57,8 +59,8 @@ void Receiver::open(uint16_t pid, const RxSettings &initial, int, const std::str
     std::lock_guard<std::mutex> l(_m);
     _st = {};
   }
-  const char *f = std::getenv("KP_SIM_FILE");
-  if (!f) throw std::runtime_error("KP_SIM_FILE not set");
+  const char *f = std::getenv("HDZ_SIM_FILE");
+  if (!f) throw std::runtime_error("HDZ_SIM_FILE not set");
   FILE *fp = std::fopen(f, "rb");
   if (!fp) throw std::runtime_error(std::string("cannot open ") + f);
   g_sim = new Sim;
@@ -68,9 +70,6 @@ void Receiver::open(uint16_t pid, const RxSettings &initial, int, const std::str
   g_sim->rec.resize(bytes / 2);
   if (std::fread(g_sim->rec.data(), 2, g_sim->rec.size(), fp) != g_sim->rec.size()) throw std::runtime_error("short read");
   std::fclose(fp);
-  _set = initial;
-  _caps = {};
-  _caps.pid = pid;
   std::string twin = f;
   if (twin.size() > 5 && twin.compare(twin.size() - 5, 5, ".cs16") == 0) twin.insert(twin.size() - 5, "-b");
   if (FILE *fb = twin != f ? std::fopen(twin.c_str(), "rb") : nullptr) {
@@ -78,11 +77,14 @@ void Receiver::open(uint16_t pid, const RxSettings &initial, int, const std::str
     if (std::fread(g_sim->rec_b.data(), 2, g_sim->rec_b.size(), fb) != g_sim->rec_b.size()) g_sim->rec_b.clear();
     std::fclose(fb);
   }
-  if (const char *c = std::getenv("KP_SIM_CENTRE")) g_sim->rec_centre = std::atof(c);
-  _caps.superspeed = std::getenv("KP_SIM_USB2") == nullptr;
-  _caps.paths = g_sim->rec_b.empty() ? 1 : 2;
+  if (const char *c = std::getenv("HDZ_SIM_CENTRE")) g_sim->rec_centre = std::atof(c);
+  _set = initial;
+  _caps = {};
+  _caps.pid = pid;
+  _caps.superspeed = std::getenv("HDZ_SIM_USB2") == nullptr;
   _caps.chip = "SIM (recording)";
   _caps.min_rate_sel = _caps.superspeed ? 1 : 4;
+  _caps.paths = g_sim->rec_b.empty() ? 1 : 2;
   _open = true;
   set_state(RxState::Starting);
 }
@@ -124,8 +126,15 @@ RxStatus Receiver::status() const {
 }
 
 void Receiver::worker() {
-  std::mt19937 rng(7);
-  std::normal_distribution<float> nd(0, 1);
+  // a little noise so empty steps have a floor: drawn once (a draw per sample kept the loop under real time)
+  std::vector<float> noise(1 << 16);
+  {
+    std::mt19937 rng(7);
+    std::normal_distribution<float> nd(0, 3);
+    for (float &v : noise) v = nd(rng);
+  }
+  uint32_t nz = 0;
+  const auto la = [](float v) { return static_cast<uint64_t>((static_cast<int>(v + 2048.5f) - 2048) & 0xFFF); };  // rounded
   const size_t N = Stream8822b::kBankSamples;
   std::vector<uint8_t> bank(N * 8);
   uint64_t seq = 0;
@@ -134,12 +143,13 @@ void Receiver::worker() {
   RxSettings s;
   BankMeta m;
   bool first = true;
-  static bool jammed = false;  // KP_SIM_JAM_S has happened
-  const char *jam = std::getenv("KP_SIM_JAM_S");
-  const auto t_jam = std::chrono::steady_clock::now() + std::chrono::duration<double>(jam ? std::atof(jam) : 0);
+  const char *jam = std::getenv("HDZ_SIM_JAM_S");
+  const bool again = g_jammed && g_jam_opens > 0;  // this open jams before its first bank
+  const auto t_jam = std::chrono::steady_clock::now() + std::chrono::duration<double>(jam && !again ? std::atof(jam) : 0);
   while (_active) {
-    if (jam && !jammed && std::chrono::steady_clock::now() >= t_jam) {
-      jammed = true;
+    if (jam && (!g_jammed || again) && std::chrono::steady_clock::now() >= t_jam) {
+      g_jam_opens -= again;
+      g_jammed = true;
       for (int n = 1; n <= 5 && _active; n++) {  // receiver.cpp: five faults in a row, then it gives up
         std::this_thread::sleep_for(std::chrono::milliseconds(n == 1 ? 200 : 400));
         std::lock_guard<std::mutex> l(_m);
@@ -198,12 +208,9 @@ void Receiver::worker() {
         }
         lo *= rot;
       }
-      re = re / dec + 3 * nd(rng);  // a little noise so empty steps have a floor
-      im = im / dec + 3 * nd(rng);
-      const uint64_t li = static_cast<uint64_t>(static_cast<int>(std::lround(re)) & 0xFFF);
-      const uint64_t lq = static_cast<uint64_t>(static_cast<int>(std::lround(im)) & 0xFFF);
+      nz += 2;
+      const uint64_t li = la(re / dec + noise[nz & 0xFFFF]), lq = la(im / dec + noise[(nz + 1) & 0xFFFF]);
       // (path B at [47:24] as the 8812BU sends it, without the noise: the recording has its own)
-      const auto la = [](float v) { return static_cast<uint64_t>(static_cast<int>(std::lround(v)) & 0xFFF); };
       const uint64_t w = li | (lq << 12) | (la(re_b / dec) << 24) | (la(im_b / dec) << 36);
       std::memcpy(bank.data() + 8 * i, &w, 8);
     }
