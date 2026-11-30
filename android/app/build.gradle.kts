@@ -18,7 +18,7 @@ android {
         minSdk = 29
         targetSdk = 35
         versionCode = 1
-        versionName = "0.1"
+        versionName = "0.0.1"
         ndk { abiFilters += listOf("arm64-v8a") }
         externalNativeBuild {
             cmake {
@@ -40,6 +40,18 @@ android {
             version = "3.31.6"
         }
     }
+    // the release key comes from env (CI secrets, or ~/.config/kepyur/release.env); without it, the debug key
+    val releaseKeystore: String? = System.getenv("KEPYUR_KEYSTORE")
+    signingConfigs {
+        create("release") {
+            if (releaseKeystore != null) {
+                storeFile = file(releaseKeystore)
+                storePassword = System.getenv("KEPYUR_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("KEPYUR_KEY_ALIAS")
+                keyPassword = System.getenv("KEPYUR_KEY_PASSWORD")
+            }
+        }
+    }
     buildTypes {
         debug {
             // the DSP must run optimised even in debug builds
@@ -47,7 +59,7 @@ android {
         }
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName(if (releaseKeystore != null) "release" else "debug")
         }
     }
     // phone: the app as it is; quest: the immersive Quest build (src/quest), same application ID

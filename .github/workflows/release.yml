@@ -1,0 +1,66 @@
+# A versioned release on every pushed v* tag: the phone and Quest release APKs, signed with the release key
+# (secrets KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD), notes from the tag's CHANGELOG.md section.
+# The tag must equal v + versionName in android/app/build.gradle.kts.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the version and the notes
+        run: |
+          grep -q "versionName = \"${GITHUB_REF_NAME#v}\"" android/app/build.gradle.kts \
+            || { echo "::error::tag $GITHUB_REF_NAME does not match versionName"; exit 1; }
+          awk -v v="$GITHUB_REF_NAME" '/^## /{p=($2==v); next} p' CHANGELOG.md > notes.md
+          grep -q '[^[:space:]]' notes.md \
+            || { echo "::error::CHANGELOG.md has no '## $GITHUB_REF_NAME' section"; exit 1; }
+
+      # devourer only: its own submodules are vendor driver trees the build does not use
+      - name: Submodules
+        run: |
+          git submodule update --init third_party/libusb third_party/wifi-sdr
+          git -C third_party/wifi-sdr submodule update --init external/devourer
+
+      - uses: cachix/install-nix-action@v31
+      # the Nix store between runs: the mipsel cross binutils are not in cache.nixos.org (built from source)
+      - uses: DeterminateSystems/magic-nix-cache-action@v15
+        with:
+          use-flakehub: false
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ hashFiles('android/**/*.kts', 'android/gradle.properties') }}
+          restore-keys: gradle-
+
+      - name: Build
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEPYUR_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEPYUR_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEPYUR_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          export KEPYUR_KEYSTORE="$RUNNER_TEMP/release.jks"
+          echo "$KEYSTORE_BASE64" | base64 -d > "$KEPYUR_KEYSTORE"
+          nix-shell --run "cd android && gradle --no-daemon -q assemblePhoneRelease assembleQuestRelease"
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          out=android/app/build/outputs/apk
+          cp $out/phone/release/app-phone-release.apk "kepyur-$GITHUB_REF_NAME-android.apk"
+          cp $out/quest/release/app-quest-release.apk "kepyur-$GITHUB_REF_NAME-quest.apk"
+          gh release create "$GITHUB_REF_NAME" "kepyur-$GITHUB_REF_NAME-android.apk" "kepyur-$GITHUB_REF_NAME-quest.apk" \
+            --title "Kepyur $GITHUB_REF_NAME" --notes-file notes.md --verify-tag

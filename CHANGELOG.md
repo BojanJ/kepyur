@@ -1,0 +1,32 @@
+# Changelog
+
+## v0.0.1 — 2026-11-30
+
+First release. Two APKs:
+- `kepyur-v0.0.1-android.apk` — Android phones
+- `kepyur-v0.0.1-quest.apk` — Meta Quest 3 / 3S
+
+### New
+- **HDZero.** Kepyur now receives HDZero as well as analog. One scan finds both; the
+  HDZero OSD is drawn over the video, and the readout shows the VTX's temperature level.
+- **Meta Quest 3 / 3S.** An immersive build: the picture is fixed to your head, with
+  passthrough or black around it, and adjustable size and distance. The channel list and
+  settings open in a window (left palm-up pinch, or the left controller's menu button).
+- **Two antennas**, on by default, combined for a cleaner picture; signal per antenna on
+  the readout.
+- **Latency** measured and shown in the readout.
+
+### Changed
+- New phone interface: the channel panel is the start screen with your last-used
+  channels, a manual tune grid with recent channels, Settings (Video, Link status,
+  About with a USB test), the readout at any screen edge, warning stripes, and stats in
+  the top-left corner. Controls fade out; a second tap on the picture hides them.
+- After a signal loss the last frame stays on screen instead of static, so you can see
+  where the drone went down.
+- Back to the last channel after an unplug mid-flight.
+- A rescan drops a channel that has gone off the air.
+- Analog decoding about twice as fast (Quest 3S).
+
+### Known issues
+- Quest: the USB adapter's stream stops every one to four minutes; the app reopens it,
+  about 2.5 s without a new frame.
