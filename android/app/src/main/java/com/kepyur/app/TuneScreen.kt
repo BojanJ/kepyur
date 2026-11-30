@@ -93,6 +93,7 @@ class TuneScreen(ctx: Context, private val channels: List<Channel>, private val 
         val sub = if (on) K.ON_ACCENT else if (off) 0xFF3F4952.toInt() else 0xFF9AA6B1.toInt()
         return LinearLayout(ctx).apply {
             orientation = VERTICAL; gravity = Gravity.CENTER
+            setPadding(ctx.dpi(12f), 0, ctx.dpi(12f), 0)   // as the recent tiles
             isEnabled = !off; isClickable = true; isFocusable = !off
             background = box(if (on) K.ACCENT else if (off) 0 else K.RAISED, 8f, ctx, if (on) K.ACCENT else if (off) K.ROW_LINE else K.LINE)
             contentDescription = "${c.name} · ${c.mhz} MHz" + (if (on) ", tuned" else "") + (if (off) ", not used by HDZero" else "")
