@@ -2,6 +2,10 @@
 // or .sigmf-data + .sigmf-meta) and print lock numbers. The bench for lock robustness.
 //
 //   kp_replay REC.cs16 [--offset HZ] [--start S] [--seconds S] [--cnr DB] [--frames] [--woven] [--comb] [-v]
+//   kp_replay REC.cs16 --b REC-b.cs16 [--only-b] [--skew N]
+//       the second antenna's recording beside it (kepyur's own two-antenna recordings): both are combined
+//       (dsp/combine.h) and decoded. --only-b: antenna B alone, to compare. --skew: samples B leads A, instead
+//       of the built-in value; what the recording itself shows is printed first.
 //   kp_replay REC.cs16 --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 720x480 -i -
 #include <chrono>
 #include <cmath>
@@ -13,6 +17,7 @@
 #include <string>
 #include <vector>
 
+#include "combine.h"
 #include "log.h"
 #include "spectrum.h"
 #include "video.h"
@@ -27,9 +32,10 @@ static double json_number(const std::string &txt, const char *key) {
 }
 
 int main(int argc, char **argv) {
-  std::string file;
+  std::string file, file_b;
   double offset = NAN, start = 0, seconds = 0, cnr = 0, fs = 40e6, mix = 0;
-  bool frames = false, woven = false, as20 = false, comb = false;
+  bool frames = false, woven = false, as20 = false, comb = false, only_b = false;
+  int skew = -1;
   for (int i = 1; i < argc; i++) {
     const std::string k = argv[i];
     auto v = [&] { return i + 1 < argc ? argv[++i] : (std::fprintf(stderr, "missing value\n"), std::exit(2), ""); };
@@ -43,6 +49,9 @@ int main(int argc, char **argv) {
     else if (k == "--frames") frames = true;
     else if (k == "--woven") woven = true;
     else if (k == "--comb") comb = true;
+    else if (k == "--b") file_b = v();
+    else if (k == "--only-b") only_b = true;
+    else if (k == "--skew") skew = std::atoi(v());
     else if (k == "-v") set_log_debug(true);
     else if (k[0] != '-') file = k;
     else {
@@ -74,18 +83,32 @@ int main(int argc, char **argv) {
     std::perror(file.c_str());
     return 1;
   }
-  std::fseek(f, static_cast<long>(start * fs) * 4, SEEK_SET);
+  FILE *fb = nullptr;  // antenna B: the same layout, sample for sample
+  if (!file_b.empty() && !(fb = std::fopen(file_b.c_str(), "rb"))) {
+    std::perror(file_b.c_str());
+    return 1;
+  }
+  const auto seek = [&](long byte) {
+    std::fseek(f, byte, SEEK_SET);
+    if (fb) std::fseek(fb, byte, SEEK_SET);
+  };
+  seek(static_cast<long>(start * fs) * 4);
   const size_t total = seconds > 0 ? static_cast<size_t>(seconds * fs) : SIZE_MAX;
 
-  std::vector<int16_t> raw(2 * 65536);
-  std::vector<cf> x(65536);
+  std::vector<int16_t> raw(2 * 65536), raw_b(2 * 65536);
+  std::vector<cf> x(65536), xb(65536);
   double mix_ph = 0;
   auto read_block = [&](size_t want) -> size_t {
-    const size_t n = std::fread(raw.data(), 4, std::min<size_t>(want, 65536), f);
+    size_t n = std::fread(raw.data(), 4, std::min<size_t>(want, 65536), f);
+    if (fb) n = std::min(n, std::fread(raw_b.data(), 4, n, fb));  // (a B that ends early ends the replay)
     for (size_t i = 0; i < n; i++) x[i] = cf(raw[2 * i] / 16.f, raw[2 * i + 1] / 16.f);
+    if (fb)
+      for (size_t i = 0; i < n; i++) xb[i] = cf(raw_b[2 * i] / 16.f, raw_b[2 * i + 1] / 16.f);
     if (mix != 0)
       for (size_t i = 0; i < n; i++) {
-        x[i] *= cf(static_cast<float>(std::cos(mix_ph)), static_cast<float>(std::sin(mix_ph)));
+        const cf rot(static_cast<float>(std::cos(mix_ph)), static_cast<float>(std::sin(mix_ph)));
+        x[i] *= rot;
+        xb[i] *= rot;
         mix_ph = std::fmod(mix_ph + 2 * M_PI * mix / fs, 2 * M_PI);
       }
     return n;
@@ -95,11 +118,36 @@ int main(int argc, char **argv) {
   {
     const long pos = std::ftell(f);
     const size_t want = static_cast<size_t>(0.1 * fs);
-    std::vector<cf> buf;
+    std::vector<cf> buf, buf_b;
     while (buf.size() < want) {
       const size_t n = read_block(want - buf.size());
       if (!n) break;
       buf.insert(buf.end(), x.begin(), x.begin() + n);
+      if (fb) buf_b.insert(buf_b.end(), xb.begin(), xb.begin() + n);
+    }
+    if (fb && buf.size() > 4096) {
+      // where the two antennas line up: A against B at each lag (B leads A by `lag` samples), DC out of both
+      const size_t n = std::min<size_t>(buf.size(), 1 << 19);
+      std::complex<double> ma{}, mb{};
+      for (size_t i = 0; i < n; i++) ma += buf[i], mb += buf_b[i];
+      ma /= double(n), mb /= double(n);
+      const int lo = -4, hi = 16;
+      std::vector<double> c(hi - lo + 1);
+      int best = 0;
+      for (int lag = lo; lag <= hi; lag++) {
+        std::complex<double> acc{};
+        for (size_t i = hi; i + hi < n; i++)
+          acc += (std::complex<double>(buf[i]) - ma) * std::conj(std::complex<double>(buf_b[i - lag]) - mb);
+        c[lag - lo] = std::abs(acc);
+        if (c[lag - lo] > c[best - lo]) best = lag;
+      }
+      double frac = best;
+      if (best > lo && best < hi) {  // the peak of the parabola through the three largest
+        const double l = c[best - 1 - lo], m = c[best - lo], r = c[best + 1 - lo];
+        frac += 0.5 * (l - r) / (l - 2 * m + r);
+      }
+      std::fprintf(stderr, "antennas: B leads A by %.1f samples = %.0f ns in this recording (built in: %.0f ns)\n", frac,
+                   frac / fs * 1e9, Combiner::kLeadNs);
     }
     Psd psd(1024);
     psd.add(buf.data(), std::min(buf.size(), static_cast<size_t>(0.025 * fs)));
@@ -114,7 +162,7 @@ int main(int argc, char **argv) {
                    vc.video ? "VIDEO" : "no video", vc.std_name, vc.lock, vc.dev_mhz);
       if (std::isnan(offset) && vc.video) offset = h.offset_hz;
     }
-    std::fseek(f, pos, SEEK_SET);
+    seek(pos);
   }
   if (std::isnan(offset)) {
     std::fprintf(stderr, "no video found; pass --offset\n");
@@ -130,8 +178,9 @@ int main(int argc, char **argv) {
     const double k = i - 31, w = 0.42 - 0.5 * std::cos(2 * M_PI * i / 62) + 0.08 * std::cos(4 * M_PI * i / 62);
     h20[i] = static_cast<float>((k == 0 ? 2 * 9.2e6 / 40e6 : std::sin(2 * M_PI * 9.2e6 / 40e6 * k) / (M_PI * k)) * w);
   }
-  int ph20 = 0;
-  auto dec20 = [&](cf *xs, size_t n) -> size_t {
+  int ph20 = 0, ph20_b = 0;
+  std::vector<cf> hist20_b(62, cf{});
+  auto dec20 = [&](cf *xs, size_t n, std::vector<cf> &hist20, int &ph20) -> size_t {
     std::vector<cf> w(hist20);
     w.insert(w.end(), xs, xs + n);
     size_t o = 0;
@@ -166,11 +215,13 @@ int main(int argc, char **argv) {
     // p is ~all signal (the recordings are ~30 dB above the floor); noise spreads over the whole fs
     const double noise_total = p / std::pow(10, cnr / 10) * (fs / 18e6);
     noise_sd = static_cast<float>(std::sqrt(noise_total / 2));
-    std::fseek(f, static_cast<long>(start * fs) * 4, SEEK_SET);
+    seek(static_cast<long>(start * fs) * 4);
     std::fprintf(stderr, "adding noise: sd %.1f per component (input power %.1f)\n", noise_sd, p);
   }
+  Combiner combiner(skew >= 0 ? skew : Combiner::skew_for(fs_dec));
+  const bool both = fb && !only_b;
   std::vector<float> dbuf;
-  double t_demod = 0, t_decode = 0;
+  double t_demod = 0, t_decode = 0, t_combine = 0;
   size_t done = 0, next_report = static_cast<size_t>(fs);
   uint64_t last_frames = 0;
   const auto t0 = std::chrono::steady_clock::now();
@@ -179,9 +230,18 @@ int main(int argc, char **argv) {
     if (!n) break;
     if (noise_sd > 0)
       for (size_t i = 0; i < n; i++) x[i] += cf(noise_sd * nd(rng), noise_sd * nd(rng));
-    const auto ta = std::chrono::steady_clock::now();
+    if (noise_sd > 0 && fb)  // (its own noise: what two antennas are for)
+      for (size_t i = 0; i < n; i++) xb[i] += cf(noise_sd * nd(rng), noise_sd * nd(rng));
+    if (only_b) std::copy(xb.begin(), xb.begin() + n, x.begin());
     size_t nn = n;
-    if (as20) nn = dec20(x.data(), n);
+    if (as20) {
+      nn = dec20(x.data(), n, hist20, ph20);
+      if (both) dec20(xb.data(), n, hist20_b, ph20_b);
+    }
+    const auto tc = std::chrono::steady_clock::now();
+    if (both) combiner.process(x.data(), xb.data(), nn);
+    const auto ta = std::chrono::steady_clock::now();
+    t_combine += std::chrono::duration<double>(ta - tc).count();
     fe.demod(x.data(), nn, dbuf);
     const auto tb = std::chrono::steady_clock::now();
     fe.decode(dbuf.data(), dbuf.size());
@@ -196,6 +256,7 @@ int main(int argc, char **argv) {
                    (unsigned long long)s.lines, (unsigned long long)s.fields, (unsigned long long)(s.frames - last_frames),
                    (unsigned long long)s.acquisitions, (unsigned long long)s.losses, s.tip, s.blank,
                    s.colour ? "on" : "off", s.burst_err);
+      if (both) std::fprintf(stderr, "         antennas: a %.1f dB, b %.1f dB\n", combiner.snr_db(0), combiner.snr_db(1));
       last_frames = s.frames;
     }
   }
@@ -206,7 +267,7 @@ int main(int argc, char **argv) {
                done / fs, dt, done / fs / dt, offset / 1e6, (unsigned long long)s.frames, fw, fh,
                (unsigned long long)s.acquisitions, (unsigned long long)s.losses,
                s.lines ? 100.0 * s.lines_locked / s.lines : 0.0);
-  std::fprintf(stderr, "cpu per second of IQ: demod %.0f ms, decode %.0f ms\n", t_demod / (done / fs) * 1e3,
-               t_decode / (done / fs) * 1e3);
+  std::fprintf(stderr, "cpu per second of IQ: combine %.0f ms, demod %.0f ms, decode %.0f ms\n",
+               t_combine / (done / fs) * 1e3, t_demod / (done / fs) * 1e3, t_decode / (done / fs) * 1e3);
   return 0;
 }

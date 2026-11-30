@@ -52,6 +52,8 @@ public:
     _th.join();
     set_window(nullptr);
   }
+  // ms from post() to the frame being in the screen's queue, smoothed (Radio::note_display)
+  float display_ms() const { return _display_ms; }
   void set_window(ANativeWindow *w) {
     std::lock_guard<std::mutex> l(_m);
     if (_win) ANativeWindow_release(_win);
@@ -65,6 +67,7 @@ public:
       _w = f.width;
       _h = f.height;
       _pending.assign(f.data, f.data + static_cast<size_t>(f.width) * f.height * 4);
+      if (!_have) _t_post = std::chrono::steady_clock::now();  // (a frame replaced before it was shown: the older one's time)
       _have = true;
     }
     _cv.notify_one();
@@ -76,11 +79,13 @@ private:
     int w = 0, h = 0;
     for (;;) {
       ANativeWindow *win;
+      std::chrono::steady_clock::time_point t_post;
       {
         std::unique_lock<std::mutex> l(_m);
         _cv.wait(l, [&] { return _have || _stop; });
         if (_stop) return;
         px.swap(_pending);
+        t_post = _t_post;
         w = _w;
         h = _h;
         _have = false;
@@ -100,6 +105,8 @@ private:
           std::memcpy(static_cast<uint32_t *>(buf.bits) + static_cast<size_t>(y) * buf.stride,
                       px.data() + static_cast<size_t>(y) * w * 4, static_cast<size_t>(cols) * 4);
         ANativeWindow_unlockAndPost(win);
+        const float ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t_post).count();
+        _display_ms = _display_ms + 0.1f * (ms - _display_ms);
       }
       ANativeWindow_release(win);
     }
@@ -111,6 +118,8 @@ private:
   std::vector<uint8_t> _pending;
   int _w = 0, _h = 0;
   bool _have = false, _stop = false;
+  std::chrono::steady_clock::time_point _t_post;  // under _m: when the frame in _pending came
+  std::atomic<float> _display_ms{0};
   std::thread _th;
 };
 
@@ -131,7 +140,11 @@ JNIEXPORT void JNICALL Java_com_kepyur_app_Native_init(JNIEnv *env, jclass, jstr
   env->ReleaseStringUTFChars(log_path, p);
   set_log_sink(file_sink);
   if (!g_render) g_render = std::make_unique<Renderer>();
-  if (!g_radio) g_radio = std::make_unique<Radio>([](const Frame &f) { g_render->post(f); });
+  if (!g_radio)
+    g_radio = std::make_unique<Radio>([](const Frame &f) {
+      g_render->post(f);
+      g_radio->note_display(g_render->display_ms());
+    });
   KP_LOGI("kepyur native ready");
 }
 
@@ -189,6 +202,10 @@ JNIEXPORT void JNICALL Java_com_kepyur_app_Native_setGain(JNIEnv *, jclass, jdou
 
 JNIEXPORT void JNICALL Java_com_kepyur_app_Native_setComb(JNIEnv *, jclass, jboolean on) {
   if (g_radio) g_radio->set_comb(on);
+}
+
+JNIEXPORT void JNICALL Java_com_kepyur_app_Native_setAntennas(JNIEnv *, jclass, jint n) {
+  if (g_radio) g_radio->set_antennas(n);
 }
 
 JNIEXPORT void JNICALL Java_com_kepyur_app_Native_record(JNIEnv *env, jclass, jdouble seconds, jstring prefix) {

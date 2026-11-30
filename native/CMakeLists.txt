@@ -9,7 +9,7 @@ set(KEPYUR_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/..)
 option(KEPYUR_RADIO "Build the radio (wifi-sdr + devourer + libusb)" ON)
 
 # ---- DSP: no hardware, shared by the app and the desktop tools ----
-add_library(kepyur_dsp STATIC dsp/video.cpp dsp/spectrum.cpp dsp/log.cpp)
+add_library(kepyur_dsp STATIC dsp/video.cpp dsp/spectrum.cpp dsp/combine.cpp dsp/log.cpp)
 target_include_directories(kepyur_dsp PUBLIC dsp)
 target_compile_options(kepyur_dsp PRIVATE -O3 -ffast-math -Wall -Wextra)
 if(ANDROID)
@@ -37,13 +37,26 @@ if(KEPYUR_RADIO)
   target_compile_options(kepyur_radio PRIVATE -O2 -Wall -Wextra)
 endif()
 
+# ---- kp_replay: the decoder on a recording. Desktop, and on a device for its speed (scripts/phone.sh bench) ----
+add_executable(kp_replay tools/kp_replay.cpp)
+target_link_libraries(kp_replay PRIVATE kepyur_dsp)
+target_compile_options(kp_replay PRIVATE -O2 -Wall)
+
 # ---- desktop tools ----
 if(NOT ANDROID)
   find_package(Threads REQUIRED)
-  add_executable(kp_replay tools/kp_replay.cpp)
-  target_link_libraries(kp_replay PRIVATE kepyur_dsp)
-  target_compile_options(kp_replay PRIVATE -O2 -Wall)
+  # tests: ctest -L kp (wifi-sdr / devourer register their own, which are not built here)
+  enable_testing()
+  add_executable(kp_combine_test tests/combine_test.cpp)
+  target_link_libraries(kp_combine_test PRIVATE kepyur_dsp)
+  target_compile_options(kp_combine_test PRIVATE -O2 -Wall -Wextra -UNDEBUG)
+  add_test(NAME combine COMMAND kp_combine_test)
+  set_tests_properties(combine PROPERTIES LABELS kp)
   if(KEPYUR_RADIO)
+    # wifi-sdr's own tool (built there only when it is the top-level project): a cold-plugged adapter is at USB 2,
+    # build/desktop/wsdr_usbmode --bus N --port P --to 3 switches it before kp_live
+    add_executable(wsdr_usbmode ${KEPYUR_ROOT}/third_party/wifi-sdr/src/wsdr_usbmode.cpp)
+    target_link_libraries(wsdr_usbmode PRIVATE wsdrcore)
     add_executable(kp_live tools/kp_live.cpp)
     target_link_libraries(kp_live PRIVATE kepyur_radio Threads::Threads)
     target_compile_options(kp_live PRIVATE -O2 -Wall)
@@ -58,7 +71,7 @@ if(NOT ANDROID)
 endif()
 
 # ---- Android JNI ----
-if(ANDROID)
+if(ANDROID AND KEPYUR_RADIO)
   add_library(kepyur SHARED jni/kepyur_jni.cpp)
   target_link_libraries(kepyur PRIVATE kepyur_radio android log)
   target_compile_options(kepyur PRIVATE -O2 -Wall)

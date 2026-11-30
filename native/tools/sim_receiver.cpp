@@ -1,6 +1,10 @@
 // A stand-in for wsdr::Receiver that plays a recording back as a live, tunable 8812BU (kp_sim only).
 // The recording's VTX stays at its real frequency: tuning elsewhere moves it in the band, and a step far
-// from it shows only noise. Bank pacing is real time. Env: KP_SIM_FILE (.cs16, 40 MS/s, centre 5770 MHz).
+// from it shows only noise. Bank pacing is real time. If the recording has a twin NAME-b.cs16 (the adapter's second
+// antenna), that is played as path B of each word and the adapter has two paths. Env: KP_SIM_FILE (.cs16, 40 MS/s,
+// centre 5770 MHz, or KP_SIM_CENTRE in Hz), KP_SIM_JAM_S
+// (seconds after the first start at which the stream jams as the chip's send path does on a Quest 3S: no more
+// banks, restarts that fail, then Error; a new open() streams again).
 #include <chrono>
 #include <cmath>
 #include <complex>
@@ -31,6 +35,7 @@ const char *rx_state_name(RxState s) {
 namespace {
 struct Sim {
   std::vector<int16_t> rec;  // I,Q (value << 4)
+  std::vector<int16_t> rec_b;  // the second antenna's, the same length, or empty
   size_t pos = 0;
   double rec_centre = 5770e6;
 };
@@ -47,6 +52,11 @@ void Receiver::set_state(RxState s, const std::string &err) {
 }
 
 void Receiver::open(uint16_t pid, const RxSettings &initial, int, const std::string &, int) {
+  close();
+  {
+    std::lock_guard<std::mutex> l(_m);
+    _st = {};
+  }
   const char *f = std::getenv("KP_SIM_FILE");
   if (!f) throw std::runtime_error("KP_SIM_FILE not set");
   FILE *fp = std::fopen(f, "rb");
@@ -61,7 +71,16 @@ void Receiver::open(uint16_t pid, const RxSettings &initial, int, const std::str
   _set = initial;
   _caps = {};
   _caps.pid = pid;
+  std::string twin = f;
+  if (twin.size() > 5 && twin.compare(twin.size() - 5, 5, ".cs16") == 0) twin.insert(twin.size() - 5, "-b");
+  if (FILE *fb = twin != f ? std::fopen(twin.c_str(), "rb") : nullptr) {
+    g_sim->rec_b.resize(g_sim->rec.size());
+    if (std::fread(g_sim->rec_b.data(), 2, g_sim->rec_b.size(), fb) != g_sim->rec_b.size()) g_sim->rec_b.clear();
+    std::fclose(fb);
+  }
+  if (const char *c = std::getenv("KP_SIM_CENTRE")) g_sim->rec_centre = std::atof(c);
   _caps.superspeed = std::getenv("KP_SIM_USB2") == nullptr;
+  _caps.paths = g_sim->rec_b.empty() ? 1 : 2;
   _caps.chip = "SIM (recording)";
   _caps.min_rate_sel = _caps.superspeed ? 1 : 4;
   _open = true;
@@ -115,7 +134,22 @@ void Receiver::worker() {
   RxSettings s;
   BankMeta m;
   bool first = true;
+  static bool jammed = false;  // KP_SIM_JAM_S has happened
+  const char *jam = std::getenv("KP_SIM_JAM_S");
+  const auto t_jam = std::chrono::steady_clock::now() + std::chrono::duration<double>(jam ? std::atof(jam) : 0);
   while (_active) {
+    if (jam && !jammed && std::chrono::steady_clock::now() >= t_jam) {
+      jammed = true;
+      for (int n = 1; n <= 5 && _active; n++) {  // receiver.cpp: five faults in a row, then it gives up
+        std::this_thread::sleep_for(std::chrono::milliseconds(n == 1 ? 200 : 400));
+        std::lock_guard<std::mutex> l(_m);
+        _st.restarts++;
+        _st.error = _st.last_fault = "sim: no packet within timeout";
+        _st.state = n < 5 ? RxState::Starting : RxState::Error;
+      }
+      _active = false;
+      break;
+    }
     bool restart;
     {
       std::lock_guard<std::mutex> l(_m);
@@ -147,7 +181,7 @@ void Receiver::worker() {
                                   static_cast<float>(std::sin(2 * M_PI * move / 40e6)));
     std::complex<float> lo(static_cast<float>(std::cos(ph)), static_cast<float>(std::sin(ph)));
     for (size_t i = 0; i < N; i++) {
-      float re = 0, im = 0;
+      float re = 0, im = 0, re_b = 0, im_b = 0;
       for (int k = 0; k < dec; k++) {
         const size_t p = g_sim->pos;
         g_sim->pos = (g_sim->pos + 2) % g_sim->rec.size();
@@ -156,6 +190,11 @@ void Receiver::worker() {
           const auto y = x * lo;
           re += y.real();
           im += y.imag();
+          if (!g_sim->rec_b.empty()) {
+            const auto yb = std::complex<float>(g_sim->rec_b[p] / 16.f, g_sim->rec_b[p + 1] / 16.f) * lo;
+            re_b += yb.real();
+            im_b += yb.imag();
+          }
         }
         lo *= rot;
       }
@@ -163,7 +202,9 @@ void Receiver::worker() {
       im = im / dec + 3 * nd(rng);
       const uint64_t li = static_cast<uint64_t>(static_cast<int>(std::lround(re)) & 0xFFF);
       const uint64_t lq = static_cast<uint64_t>(static_cast<int>(std::lround(im)) & 0xFFF);
-      const uint64_t w = li | (lq << 12);
+      // (path B at [47:24] as the 8812BU sends it, without the noise: the recording has its own)
+      const auto la = [](float v) { return static_cast<uint64_t>(static_cast<int>(std::lround(v)) & 0xFFF); };
+      const uint64_t w = li | (lq << 12) | (la(re_b / dec) << 24) | (la(im_b / dec) << 36);
       std::memcpy(bank.data() + 8 * i, &w, 8);
     }
     ph = std::arg(lo);

@@ -63,6 +63,7 @@ scripts/phone.sh install
 scripts/phone.sh usbtest    # 60 s at 40 MS/s + 60 s at 20 MS/s, then scan/watch; logs -> logs/
 scripts/phone.sh run        # normal start
 scripts/phone.sh logs NAME  # pull kepyur.log + logcat
+scripts/phone.sh record2    # while watching: record 5 s of both antennas into rec/ (see Two antennas)
 ```
 
 ## Desktop bench
@@ -77,5 +78,112 @@ build/desktop/kp_live --scan --frames | ffplay -f rawvideo -pixel_format rgb0 -v
 
 Measured on the spike's recordings (R4 NTSC VTX on the bench): 96.5 % of lines locked, no lock losses
 over 10 s; the picture holds to about 5 dB CNR (it gets snowy, it doesn't drop).
+
+## Speed
+
+`kp_replay` ends with the CPU each stage took per second of signal, on one core. `scripts/phone.sh bench` builds it
+for arm64 and runs it on the phone or headset (no adapter: 1.2 s of `rec/ab-still.cs16`, one antenna and both, on a
+core of the fastest class and one of the next, with the core's clock read during the run).
+
+This PC, 5 s of `rec/ab-still.cs16` (R4 NTSC, 40 MS/s), ms of CPU per second of signal, before → after the
+2026-11-30 speed work. The device builds are the NDK's Clang, so beside GCC there is an x86-64 build by that
+compiler with the Android toolchain's flags, run here (as kepyur-hd's `native/README.md` does):
+
+| build | demod | decode | decode with the colour filter | combine (two antennas) | unpack, one / two antennas |
+|---|---|---|---|---|---|
+| GCC | 124 → 72 | 226 → 89 | 290 → 156 | 62 | |
+| NDK Clang, x86-64 | 63 → 57 | 248 → **75** | 303 → 129 | 44 | 21.6 → 7.9 / 43.1 → 18.6 |
+
+On a Quest 3S (`scripts/phone.sh bench`, 2026-11-30, headset awake, both decoders in one session; by the wall
+clock, so with whatever else the headset ran on that core):
+
+| core, clock read during the run | demod | decode | combine (two antennas) |
+|---|---|---|---|
+| cpu2 at the 1.65 GHz cap | 371–393 → 309 | 1050–1107 → **489–502** | 252 |
+| cpu0 at 1.92 GHz | 293 → 255 | 840 → 397 | 199 |
+
+Before, the decode thread needed more than the capped core had (the live run of that morning dropped 35 blocks
+a second from its queue); now it needs half of one. The gain is 2.2 × there against 3.3 × on the PC: the
+headset's core is held back by the filters' feedback (a biquad's next sample waits for the last one's two
+multiply-adds: 9 ns a sample for one section of four alone, 10.9 ns for both, 18 ns for the seven one after
+the other; timed there with the loop on its own). Stage times at the cap, of 490 ms: filters 215, their inputs
+and the sync median 65, sync tracking with the bursts, levels and frames 80, the picture 125.
+
+What changed, with kepyur-hd's methods (plain loops over straight arrays that the compilers vectorise; `dsp/vec.h`,
+four floats by the compilers' vector type, where they do not):
+
+- Decoder filters: the eight biquads a sample (sync, luma × 2 and its notch, chroma × 4) are two sections of
+  four side by side, over blocks of 1024 samples into the rings (the notch is the second section's fourth lane,
+  one sample behind: luma goes into its ring a sample late); the chroma oscillator is a table of turns from the
+  block's start; the sync path's median is a pass of its own.
+- Sync tracking goes straight to the next sample under the threshold (or overdue) between pulses: 9 in 10
+  samples, tested sixteen at a time.
+- Picture: per line, each pixel's place among the samples, then luma, chroma, U/V, PAL averaging and RGB as
+  separate passes in float (were double arithmetic, ring masks and range tests per pixel).
+- Halfband: even and odd places as straight arrays, six products for each output (the filter is the same from
+  both ends), four outputs at a time; the DC sum in four parts.
+- Radio: a bank's samples are cut from the 32-bit halves of the adapter's words, each antenna in its own loop.
+
+Output: the same up to rounding. Against the frames of the decoder before, on eleven cases (still and moving
+takes, 20 and 40 MS/s, 8 dB CNR, colour filter, woven, two antennas): 99.94–99.99 % of bytes equal, none more than
+1 apart (3 on the moving take), frames and locked lines the same. Simulated PAL (`fpv_sim.py`) the same, but for
+the first frame, where colour comes on 13 lines earlier in one case and later in the other: which way the first
+burst's ±45° is read is decided by rounding. The arm64 build under `qemu-aarch64` draws the same frames.
+
+Not measured: a watch on the Quest with this decoder (the status line's `cpu demod / decode`, drops), anything
+on the phone. Not done, by size on the Quest: the filters on a thread of their own (they are over half the
+decode; kepyur-hd split its front end the same way), the combiner's sums on every 4th sample (it is the larger
+half of what two antennas add to the demod thread), the colour filter's own loop (two fifths of the decode with
+it on). Tried there, no gain: the filters in direct form 1 (14.7 ns a sample), their outputs stored whole and
+sorted after (11.6 ns).
+
+## Latency
+
+While watching, the app's label ends with the picture's age in ms when it is handed to the screen: the sum of the
+radio's stages, each averaged over the last second's frames (`native/radio/radio.h`, `note_display`). The parts
+are in the status (`"latency"`) and in the log's `status:` line:
+
+| part | what | how |
+|---|---|---|
+| usb queue | a bank of samples waiting for the DSP thread | measured |
+| demod | unpack, combine, demod of that bank | measured |
+| decode queue | its samples waiting for the decode thread (up to 26 ms when that thread is behind) | measured |
+| decode | from there to the finished frame | measured |
+| field | a field is shown when it is complete: its last line is new, its first most of a field old; the mean | from the standard: NTSC 7.9 ms, PAL 9.4 ms |
+| display | copying the frame and posting it to the screen's queue | measured (the app; 0 in `kp_live`) |
+
+Not in it: the camera and VTX, the adapter and USB before a bank arrives (a bank is 0.2 ms long), the screen after
+the post (its compositor and refresh). `kp_sim` on this PC: 0.01 + 0.05 + 0.01 + 0.08 + 7.9 = 8.1 ms.
+
+## Two antennas
+
+The RTL8812BU sends both of its antennas in every sample. Settings → "Two antennas" (on by default in the app, one antenna in `kp_live` and the web version;
+`kp_live --antennas 2`) adds them in phase before the FM demodulator, each weighted by how clean it is
+(`native/dsp/combine.h`): the picture holds through fades that take out one antenna. The scan still listens
+on antenna A.
+
+While watching with both, the app's label ends with `A x B y dB` (status `ant_snr_db`): each antenna's carrier
+over its noise as the combiner measures it, mean power over mean power for the last second. It is for telling
+the antennas apart and seeing a fade, not a CNR to quote: a clean signal on the bench reads 12-14 dB (the
+video's fast edges are not constant in amplitude after the receiver's filter and count as noise), the moving
+take 6-10 dB (A) and 8-12 dB (B), the still take with noise added to 8 dB CNR 4-6 dB.
+
+```sh
+build/desktop/kp_live --watch 5769 --antennas 2 --record 5 rec/take   # rec/take.cs16 + take-b.cs16 + take.json
+scripts/antennas.sh rec/take.cs16          # antenna A alone, B alone, both combined: frames and lines locked
+build/desktop/kp_replay rec/take.cs16 --b rec/take-b.cs16 --frames | ffplay ...
+ctest --test-dir build/desktop -L kp       # the combiner's self-check (ninja -C build/desktop kp_combine_test first)
+```
+
+Measured on the PC (T3U Plus, R4 NTSC VTX, 2026-11-30; `scripts/antennas.sh`):
+
+| take | antenna A | antenna B | combined |
+|---|---|---|---|
+| 10 s, VTX moved around | 489 frames, 3 lock losses, 89.4 % lines | 558, 0, 91.9 % | 585, 0, 95.8 % |
+| 5 s still, + noise to 8 dB CNR (`--cnr 8`) | 233, 2, 0 % | 268, 0, 92.4 % | 295, 0, 96.0 % |
+| the same at 6 dB CNR | 211, 4, 0 % | 247, 5, 0 % | 285, 0, 94.4 % |
+
+On these adapters antenna B does not lead A (0.4 samples or less; `Combiner::kLeadNs`). The combiner costs
+half as much again as the demodulator (61 ms per second of IQ on a Ryzen 9 7900). Not yet measured on the phone.
 
 License: GPL-2.0 (wifi-sdr is GPL-2.0-only).

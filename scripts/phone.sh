@@ -7,6 +7,11 @@
 #   scripts/phone.sh usbtest                 40 MS/s 60 s + 20 MS/s 60 s stream test, then scan/watch; pulls logs
 #   scripts/phone.sh run                     start normally (scan, list, watch)
 #   scripts/phone.sh logs [NAME]             pull kepyur.log + logcat into logs/<date>-NAME/
+#   scripts/phone.sh record2 [SECONDS]       while the app is watching: record both antennas (default 5 s) and
+#                                            pull the take into rec/ (then: scripts/antennas.sh rec/NAME.cs16)
+#   scripts/phone.sh bench [REC.cs16]        the decoder's speed on the device, no adapter: kp_replay on 1.2 s of a
+#                                            two-antenna take (default rec/ab-still.cs16), one antenna and both, on
+#                                            a fastest core and on one of the next class
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 PKG=com.kepyur.app
@@ -29,6 +34,40 @@ pull_logs() {
   adb shell dumpsys usb > "$dir/dumpsys-usb.txt" 2>/dev/null || true
   echo "logs -> $dir"
   grep -E "usbtest|test: result|usb3 switch|radio:|open failed|error" "$dir/kepyur.log" | tail -30 || true
+}
+
+bench() {
+  local B=$ROOT/build/android-bench D=/data/local/tmp/kepyur REC=${1:-$ROOT/rec/ab-still.cs16}
+  [ -f "$REC" ] && [ -f "${REC%.cs16}-b.cs16" ] && [ -f "${REC%.cs16}.json" ] || \
+    { echo "no $REC with its -b.cs16 and .json (a two-antenna take: kp_live --antennas 2 --record, phone.sh record2)" >&2; exit 1; }
+  cmake -S "$ROOT/native" -B "$B" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake" \
+    -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=29 -DANDROID_STL=c++_static -DCMAKE_BUILD_TYPE=Release -DKEPYUR_RADIO=OFF > /dev/null
+  ninja -C "$B" kp_replay > /dev/null
+  # the first 1.2 s of both antennas (192 MB each), pushed once
+  local n=$((48000000 * 4)) f
+  head -c $n "$REC" > "$B/bench.cs16"
+  head -c $n "${REC%.cs16}-b.cs16" > "$B/bench-b.cs16"
+  cp "${REC%.cs16}.json" "$B/bench.json"
+  adb shell mkdir -p $D
+  adb push "$B/kp_replay" $D/ > /dev/null
+  for f in bench.json bench.cs16 bench-b.cs16; do
+    [ "$(adb shell "cksum < $D/$f" 2>/dev/null | tr -d '\r')" = "$(cksum < "$B/$f")" ] || adb push "$B/$f" $D/
+  done
+  # core classes by max frequency: one of the fastest, then one of the next class (a Quest 3S: cpu2-5, cpu0-1)
+  local freqs big mid c
+  freqs=$(adb shell 'for c in /sys/devices/system/cpu/cpu[0-9]*; do echo ${c##*cpu} $(cat $c/cpufreq/cpuinfo_max_freq); done' | tr -d '\r')
+  echo "$freqs" | sort -k2,2nr -k1,1n | awk '{ print "  cpu" $1 " up to " $2 / 1e6 " GHz" }'
+  big=$(echo "$freqs" | sort -k2,2nr | head -1 | cut -d' ' -f1)
+  mid=$(echo "$freqs" | awk -v f="$(echo "$freqs" | sort -k2,2nr | head -1 | cut -d' ' -f2)" '$2 < f' | sort -k2,2nr | head -1 | cut -d' ' -f1)
+  for c in $big $mid; do
+    for f in "" "--b $D/bench-b.cs16"; do
+      # the core's clock half a second into the run: a Quest caps it (1.65 GHz with the headset awake and a 2D app
+      # in front), a warm phone throttles. Read it before believing a number.
+      echo "== cpu$c, $([ -n "$f" ] && echo two antennas || echo one antenna)"
+      adb shell "taskset $(printf '%x' $((1 << c))) $D/kp_replay $D/bench.cs16 $f 2>&1 | grep -E '^(done|cpu)' &
+                 sleep 0.5; echo \"   clock \$(cat /sys/devices/system/cpu/cpu$c/cpufreq/scaling_cur_freq) kHz\"; wait" | tr -d '\r'
+    done
+  done
 }
 
 case "${1:-}" in
@@ -55,5 +94,26 @@ case "${1:-}" in
     adb shell am start -n $PKG/.MainActivity
     ;;
   logs) pull_logs "${2:-session}" ;;
-  *) sed -n '2,10p' "$0"; exit 2 ;;
+  record2)
+    secs=${2:-5}
+    dir=/sdcard/Android/data/$PKG/files
+    adb shell am start -n $PKG/.MainActivity --ei antennas 2 > /dev/null
+    sleep 3  # the watch starts over with both antennas
+    before=$(adb shell ls $dir | grep -c '^rec-.*\.json$' || true)
+    adb shell am start -n $PKG/.MainActivity --ef record "$secs" > /dev/null
+    echo "recording $secs s of both antennas (320 MB a second) ..."
+    for i in $(seq 1 $((secs * 4 + 20))); do
+      sleep 1
+      [ "$(adb shell ls $dir | grep -c '^rec-.*\.json$' || true)" -gt "$before" ] && break
+    done
+    name=$(adb shell ls -t $dir | grep -m1 '^rec-.*\.json$' | tr -d '\r' | sed 's/\.json$//')
+    [ -n "$name" ] || { echo "no recording appeared (is the app watching a pilot?)" >&2; exit 1; }
+    mkdir -p "$ROOT/rec"
+    for f in $name.json $name.cs16 $name-b.cs16; do adb pull "$dir/$f" "$ROOT/rec/$f"; done
+    adb shell rm -f "$dir/$name.cs16" "$dir/$name-b.cs16" "$dir/$name.json"
+    grep -E "record:|status:" <(adb shell cat "$APP_LOG") | tail -4
+    echo "take -> $ROOT/rec/$name.cs16 (+ -b.cs16). Next: scripts/antennas.sh rec/$name.cs16"
+    ;;
+  bench) bench "${2:-}" ;;
+  *) sed -n '2,15p' "$0"; exit 2 ;;
 esac

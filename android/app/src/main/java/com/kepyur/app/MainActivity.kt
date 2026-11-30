@@ -85,6 +85,7 @@ class MainActivity : Activity() {
         mode = intent?.getStringExtra("mode") ?: "normal"
         Native.init(getExternalFilesDir(null)!!.absolutePath + "/kepyur.log")
         Native.setComb(prefs().getBoolean("comb", false))  // the native Radio lives for the whole process
+        Native.setAntennas(if (prefs().getBoolean("antennas2", true)) 2 else 1)
         Native.log("start, mode=$mode, ${Build.MANUFACTURER} ${Build.MODEL} Android ${Build.VERSION.RELEASE}")
         buildUi()
         val f = IntentFilter().apply {
@@ -110,7 +111,7 @@ class MainActivity : Activity() {
         debugExtras(intent)
     }
 
-    /** adb shell am start -n com.kepyur.app/.MainActivity --ei watchrate 1|2 --ef gain 30 --ez comb true --ef record 3 */
+    /** adb shell am start -n com.kepyur.app/.MainActivity --ei watchrate 1|2 --ef gain 30 --ez comb true --ei antennas 1|2 --ef record 3 */
     private fun debugExtras(i: Intent) {
         if (i.hasExtra("gain")) {
             val g = i.getFloatExtra("gain", -1f).toDouble()
@@ -122,6 +123,12 @@ class MainActivity : Activity() {
             val on = i.getBooleanExtra("comb", false)
             Native.setComb(on)
             Native.log("debug: comb ${if (on) "on" else "off"}")
+            if (watchingHz > 0 && state == State.RUNNING && !i.hasExtra("watchrate")) Native.watch(watchingHz)
+        }
+        if (i.hasExtra("antennas")) {
+            val n = i.getIntExtra("antennas", 1)
+            Native.setAntennas(n)
+            Native.log("debug: antennas $n")
             if (watchingHz > 0 && state == State.RUNNING && !i.hasExtra("watchrate")) Native.watch(watchingHz)
         }
         if (i.hasExtra("watchrate")) {
@@ -325,6 +332,10 @@ class MainActivity : Activity() {
             if (m == "watch") append("%.0f MHz · ".format(watchingHz / 1e6))
             append(lockTxt)
             if (m == "watch" && locked) append(" · %.0f fps".format(video?.optDouble("fps") ?: 0.0))
+            // the picture's age when it goes to the screen, the sum of the radio's stages (radio.h note_display)
+            s.optJSONObject("latency")?.let { if (m == "watch" && locked) append(" · %.0f ms".format(it.optDouble("total"))) }
+            // two antennas: each one's carrier over its noise as the combiner weighs them (dsp/combine.h)
+            s.optJSONArray("ant_snr_db")?.let { if (m == "watch") append(" · A %.0f B %.0f dB".format(it.optDouble(0), it.optDouble(1))) }
             val load = s.optDouble("dsp_load")
             val dropped = s.optLong("dropped")
             if (load > 0.8 || dropped > 0) append("  [cpu %.0f%%, dropped %d]".format(load * 100, dropped))
@@ -482,6 +493,22 @@ class MainActivity : Activity() {
         })
         body.addView(TextView(this).apply {
             text = "Fewer rainbow fringes on fine detail and OSD text. NTSC cameras only. Uses more CPU."
+            textSize = 13f; setTextColor(Color.rgb(170, 170, 170))
+            setPadding(0, dpi(4f), dpi(48f), 0)
+        })
+        body.addView(Switch(this).apply {
+            text = "Two antennas"; textSize = 17f
+            setPadding(0, dpi(16f), 0, 0)
+            isChecked = prefs().getBoolean("antennas2", true)
+            setOnCheckedChangeListener { _, on ->
+                prefs().edit().putBoolean("antennas2", on).apply()
+                Native.setAntennas(if (on) 2 else 1)
+                Native.log("settings: antennas ${if (on) 2 else 1}")
+                if (watchingHz > 0 && state == State.RUNNING) Native.watch(watchingHz)  // rebuilds the decoder
+            }
+        })
+        body.addView(TextView(this).apply {
+            text = "Receive on both of the adapter's antennas and combine them: a steadier picture through fades. Uses more CPU."
             textSize = 13f; setTextColor(Color.rgb(170, 170, 170))
             setPadding(0, dpi(4f), dpi(48f), 0)
         })

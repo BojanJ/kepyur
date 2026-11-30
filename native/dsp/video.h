@@ -54,7 +54,7 @@ struct DecoderOpts {
   bool force_invert = false;   // only try sync at the high-frequency end
   bool colour = true;          // decode colour (falls back to grey when there is no usable burst)
   bool comb = false;           // NTSC: adaptive 3-line comb for chroma (fewer rainbows on fine detail and
-                               // OSD text; ~+15 % decode CPU)
+                               // OSD text; ~+60 % decode CPU)
 };
 
 class Decoder;
@@ -82,7 +82,9 @@ private:
   float _h[kHb];
   std::vector<float> _tr, _ti;     // step^i, i < kTab
   cf _stepN{1, 0}, _rot{1, 0}, _dc{}, _prev{1, 0};
-  std::vector<float> _wr, _wi;     // mixed samples with kHb-1 of history in front
+  std::vector<float> _wr, _wi;     // mixed samples with kHb-1 of history in front (and one to spare)
+  std::vector<float> _er, _ei;     // the halfband's input at the even places of its windows; _cr, _ci: the odd
+  std::vector<float> _cr, _ci;
   std::vector<float> _yr, _yi;     // decimated
   int _phase = 0;                  // start of the next halfband window in the next chunk (0 or 1)
   std::vector<float> _dbuf;

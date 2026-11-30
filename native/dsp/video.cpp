@@ -8,6 +8,7 @@
 #include <cstring>
 
 #include "log.h"
+#include "vec.h"
 
 namespace kp {
 
@@ -56,21 +57,43 @@ struct Biquad {  // RBJ low-pass
   }
 };
 
+// Four of them side by side, one a lane (vec.h): a biquad feeds back, so no compiler vectorises it along the
+// samples, and seven of them a sample one after the other were the decode thread's largest cost. A lane left
+// unset passes its input through.
+struct Biquad4 {
+  f4 b0{1, 1, 1, 1}, b1{}, b2{}, a1{}, a2{}, z1{}, z2{};
+  void set(int lane, const Biquad &q) {
+    b0[lane] = q.b0, b1[lane] = q.b1, b2[lane] = q.b2, a1[lane] = q.a1, a2[lane] = q.a2;
+  }
+  inline f4 run(f4 x) {
+    const f4 y = b0 * x + z1;
+    z1 = b1 * x - a1 * y + z2;
+    z2 = b2 * x - a2 * y;
+    return y;
+  }
+};
+
 }  // namespace
 
 // ---- the decoder (streaming, one sample of discriminator output at a time, MHz) ----------------------
 class Decoder {
 public:
   Decoder(double fs, FrameSink sink, const DecoderOpts &o) : fs(fs), sink(std::move(sink)), o(o) {
-    luma_ring.assign(8192, 0);
-    chroma_ring.assign(8192, cf{});
-    ring_mask = 8191;
-    // chroma: mixed down by the subcarrier, 4th-order Butterworth low-pass at 1.2 MHz (U/V bandwidth)
-    for (Biquad *b : {&cl_r1, &cl_i1}) b->design(1.2e6, fs, 0.54);
-    for (Biquad *b : {&cl_r2, &cl_i2}) b->design(1.2e6, fs, 1.31);
-    lp_luma.design(3.0e6, fs, 0.54);
-    lp_luma2.design(3.0e6, fs, 1.31);
-    lp_sync.design(1.0e6, fs);
+    luma_ring.assign(2 * (kLook + 1), 0);
+    chroma_ring.assign(2 * (kLook + 1), cf{});
+    ring_mask = 2 * (kLook + 1) - 1;
+    // The filters, two sections deep, four lanes wide (filter()): chroma real and imaginary (mixed down by the
+    // subcarrier, 4th-order Butterworth low-pass at 1.2 MHz, the U/V bandwidth), luma (the same at 3 MHz; its
+    // notch is the second sections' fourth lane), sync (1 MHz, one section)
+    Biquad q;
+    q.design(1.2e6, fs, 0.54), bq_a.set(0, q), bq_a.set(1, q);
+    q.design(1.2e6, fs, 1.31), bq_b.set(0, q), bq_b.set(1, q);
+    q.design(3.0e6, fs, 0.54), bq_a.set(2, q);
+    q.design(3.0e6, fs, 1.31), bq_b.set(2, q);
+    q.design(1.0e6, fs), bq_a.set(3, q);
+    for (auto *v : {&px_f, &px_g, &px_y, &px_u, &px_v}) v->assign(o.width, 0.f);
+    px_i.assign(o.width, 0);
+    px_j.assign(o.width, 0);
     acq.resize(static_cast<size_t>(fs * 0.06));  // 60 ms
     hist.assign(800, 0);
     set_std(o.std_force == 2 ? kPal : kNtsc);
@@ -97,20 +120,90 @@ public:
     return s;
   }
 
-  inline void push(float d) {
-    // sync path: 5 MHz LP + 3-point median; luma path: 3 MHz LP (two sections)
-    const float s = lp_sync.run(d);
-    const float m = std::max(std::min(med_a, med_b), std::min(std::max(med_a, med_b), s));
-    med_b = med_a;
-    med_a = s;
-    luma_ring[n & ring_mask] = luma_notch.run(lp_luma2.run(lp_luma.run(d)));
-    if (o.colour) {
-      // the oscillator's phase belongs to the absolute sample index: burst and picture share it
-      const cf c = d * std::conj(lo);
-      lo *= lo_step;
-      if ((n & 4095) == 0) lo /= std::abs(lo);
-      chroma_ring[n & ring_mask] = cf(cl_r2.run(cl_r1.run(c.real())), cl_i2.run(cl_i1.run(c.imag())));
+  // Discriminator output, a block at a time: the filters over the block into the rings (which so run up to
+  // kBlock samples ahead of n), then the sync tracking sample by sample, drawing lines out of the rings.
+  void run(const float *d, size_t cnt) {
+    while (cnt > 0) {
+      const size_t at = n & ring_mask;
+      const int m = static_cast<int>(std::min({cnt, static_cast<size_t>(kBlock), ring_mask + 1 - at}));
+      filter(d, m, at);
+      for (int i = 0; i < m;) {
+        if (!acquiring && !low && gated_lines >= 64) {
+          // Between sync pulses (9 samples in 10) step() only waits for the sync path to go under the threshold
+          // or for the line to be overdue: straight to the first sample where one of them is so.
+          const double due = line_start >= 0 ? line_start + T * 1.08 - static_cast<double>(n) : m;  // step()'s freewheel test
+          const int stop = due < 0 ? i : due >= m - i ? m : i + static_cast<int>(due) + 1;  // the first sample overdue
+          const int i0 = i;
+          const float sg = sign, th = thr;
+          while (i + 16 <= stop) {  // sixteen at a time (their smallest: a loop the compilers vectorise)
+            float mn = sg * blk_sync[i];
+            for (int k = 1; k < 16; k++) mn = std::min(mn, sg * blk_sync[i + k]);
+            if (mn < th) break;
+            i += 16;
+          }
+          while (i < stop && sg * blk_sync[i] >= th) i++;
+          n += i - i0;
+          if (i == m) break;
+        }
+        step(blk_sync[i++]);
+      }
+      d += m;
+      cnt -= m;
     }
+  }
+
+private:
+  static constexpr int kBlock = 1024;
+  // how far back of n the rings are read at most. They hold twice that: what filter() wrote ahead of n has not
+  // overwritten anything still read.
+  static constexpr int64_t kLook = 8191;
+
+  // sync path: 1 MHz LP + 3-point median (-> blk_sync); luma path: 3 MHz LP (two sections) + notch; chroma: mixed
+  // down, 1.2 MHz LP (two sections). m samples from n on, into the rings from `at`.
+  void filter(const float *d, int m, size_t at) {
+    // each sample's four filter inputs side by side: chroma real and imaginary, luma, sync
+    float *x4 = blk_x;
+    if (o.colour) {
+      // The oscillator as a table of turns from the block's first sample (as the front end's mixer): its phase
+      // belongs to the absolute sample index, burst and picture share it. d * conj(lo).
+      const float pr = lo.real(), pi = lo.imag();
+      const float *tr = lo_tr.data(), *ti = lo_ti.data();
+      for (int i = 0; i < m; i++) {
+        x4[4 * i] = d[i] * (pr * tr[i] - pi * ti[i]);
+        x4[4 * i + 1] = -d[i] * (pr * ti[i] + pi * tr[i]);
+        x4[4 * i + 2] = d[i];
+        x4[4 * i + 3] = d[i];
+      }
+      lo *= cf(tr[m], ti[m]);
+      lo /= std::abs(lo);
+    } else {
+      for (int i = 0; i < m; i++) x4[4 * i] = x4[4 * i + 1] = 0, x4[4 * i + 2] = x4[4 * i + 3] = d[i];
+    }
+    // Two sections of four. The second's last lane is luma's notch: it takes luma's second section as of the
+    // sample before (the same pass gives that only now), so luma goes into its ring one sample behind the rest;
+    // nothing reads the newest sample (draw_line and ring_mean stop short of n).
+    Biquad4 a = bq_a, b = bq_b;  // (copies: the state stays in registers over the loop)
+    f4 y = bq_y;
+    float *lp = blk_lp + 2;  // the sync path before its median, the block before's last two in front
+    float *luma = luma_ring.data();
+    cf *chroma = chroma_ring.data() + at;
+    for (int i = 0; i < m; i++) {
+      f4 x = a.run(load4(x4 + 4 * i));
+      lp[i] = x[3];
+      x[3] = y[2];
+      y = b.run(x);
+      chroma[i] = cf(y[0], y[1]);
+      luma[(at + i - 1) & ring_mask] = y[3];
+    }
+    bq_a = a, bq_b = b, bq_y = y;
+    for (int i = 0; i < m; i++) {
+      const float p = lp[i - 1], pp = lp[i - 2];
+      blk_sync[i] = std::max(std::min(p, pp), std::min(std::max(p, pp), lp[i]));
+    }
+    blk_lp[0] = lp[m - 2], blk_lp[1] = lp[m - 1];
+  }
+
+  inline void step(float m) {
     const uint64_t now = n++;
     if (acquiring) {
       if (acq_n < acq.size())
@@ -152,7 +245,6 @@ public:
     }
   }
 
-private:
   double fs;
   FrameSink sink;
   DecoderOpts o;
@@ -192,16 +284,23 @@ private:
   // kepyur: colour. A free-running oscillator at the nominal subcarrier mixes chroma to baseband; a
   // per-line PLL on the burst tracks the transmitter's subcarrier phase (and its small frequency error);
   // PAL: the burst's +-45 degree swing gives the V switch, and adjacent lines are averaged (PAL-D).
-  Biquad luma_notch, cl_r1, cl_r2, cl_i1, cl_i2;
-  cf lo{1, 0}, lo_step{1, 0};
+  Biquad4 bq_a, bq_b;  // the filters' first and second sections (constructor; luma's notch: set_std)
+  f4 bq_y{};           // the second sections' output for the sample before
+  cf lo{1, 0};                           // the oscillator at sample n (block starts)
+  std::vector<float> lo_tr, lo_ti;       // its turn after i samples, i <= kBlock
+  float blk_x[4 * kBlock];  // filter(): the filters' inputs
+  float blk_lp[kBlock + 2] = {}, blk_sync[kBlock];  // the sync path before and after its 3-point median
+  // draw_line: per pixel, where it lies in the line's luma and chroma samples (whole + fraction), then Y, U, V
+  std::vector<int> px_i, px_j;
+  std::vector<float> px_f, px_g, px_y, px_u, px_v;
+  std::vector<float> line_y;             // a line's samples out of the rings where they wrap
+  std::vector<cf> line_c;
   double c_phase = 0, c_dphi = 0;  // burst reference phase (rad) and its drift per line
   int64_t c_last_line = -1;
   float c_mag = 0, c_err = 1;      // burst amplitude (MHz), mean |phase error| (rad)
   bool colour_on = false;
   int c_good = 0;
-  std::vector<cf> prev_uv;         // PAL-D: the previous line's U/V
-  float med_a = 0, med_b = 0;
-  Biquad lp_luma, lp_luma2, lp_sync;
+  std::vector<float> prev_u, prev_v;  // PAL-D: the previous line's U/V
   bool low = false, longrun = false;
   uint64_t low_start = 0;
   double T = 0, line_start = -1;
@@ -245,12 +344,20 @@ private:
     frame.assign(static_cast<size_t>(o.width) * s.active * 2 * 4, 0);
     const double fsc = &s == &kPal ? 4.43361875e6 : 315e6 / 88;
     const double a = 2 * M_PI * fsc / fs;
-    lo_step = cf(static_cast<float>(std::cos(a)), static_cast<float>(std::sin(a)));
-    luma_notch.notch(fsc, fs, 1.5);  // the subcarrier out of the picture (also the B/W herringbone)
+    lo_tr.resize(kBlock + 1);
+    lo_ti.resize(kBlock + 1);
+    for (int i = 0; i <= kBlock; i++) {
+      lo_tr[i] = static_cast<float>(std::cos(a * i));
+      lo_ti[i] = static_cast<float>(std::sin(a * i));
+    }
+    Biquad q;
+    q.notch(fsc, fs, 1.5);  // the subcarrier out of the picture (also the B/W herringbone)
+    bq_b.set(3, q);
     comb = o.comb && &s != &kPal;
     comb_w = a;
     comb_epoch++;
-    prev_uv.assign(o.width, cf{});
+    prev_u.assign(o.width, 0.f);
+    prev_v.assign(o.width, 0.f);
     colour_on = false;
     c_good = 0;
     c_last_line = -1;
@@ -445,7 +552,7 @@ private:
   bool burst(double ls, bool &pal_v) {
     const double us = 1e-6 * fs;
     const int64_t i0 = static_cast<int64_t>(ls + 6.0 * us), i1 = static_cast<int64_t>(ls + 7.8 * us);
-    if (i1 >= static_cast<int64_t>(n) || static_cast<int64_t>(n) - i0 > static_cast<int64_t>(ring_mask)) return false;
+    if (i1 >= static_cast<int64_t>(n) || static_cast<int64_t>(n) - i0 > kLook) return false;
     cf b{};
     for (int64_t i = i0; i < i1; i++) b += chroma_ring[i & ring_mask];
     b /= static_cast<float>(i1 - i0);
@@ -538,7 +645,7 @@ private:
     // line's subcarrier phase: the oscillator runs on the absolute sample index, so what is mixed down one
     // line away comes out turned by w*T
     if (dn && ls + a0 + aw + cdel + T + 2 >= static_cast<double>(n)) dn = false;
-    if (up && static_cast<double>(n) - (ls + a0 - T) > static_cast<double>(ring_mask) - 8) up = false;
+    if (up && static_cast<double>(n) - (ls + a0 - T) > static_cast<double>(kLook) - 8) up = false;
     // The comb, on every other pixel (chroma is 1.2 MHz wide; per pixel cost twice as much for nothing
     // visible) and interpolated in between below: chroma becomes c * (1 - comb_m) - comb_o.
     const bool comb_on = col && (up || dn);
@@ -556,7 +663,7 @@ private:
         comb_o[h] = cf{};
         const double p = ls + a0 + step * h, pc = p + cdel;
         const int64_t i0 = static_cast<int64_t>(p + 0.5), j0 = static_cast<int64_t>(pc);
-        if (j0 + Ti + 3 >= static_cast<int64_t>(n) || static_cast<int64_t>(n) - (i0 - Ti) > static_cast<int64_t>(ring_mask) - 8) continue;
+        if (j0 + Ti + 3 >= static_cast<int64_t>(n) || static_cast<int64_t>(n) - (i0 - Ti) > kLook - 8) continue;
         // a neighbour's weight: 1 while its luma here is within kCombFull of this line's, 0 past kCombNone
         const float y0 = luma_ring[i0 & ring_mask];
         const float wu = up ? std::clamp(w1 - std::fabs(luma_ring[(i0 - Ti) & ring_mask] - y0) * wk, 0.f, 1.f) : 0.f;
@@ -585,50 +692,93 @@ private:
       comb_m[nc] = comb_m[nc - 1];
       comb_o[nc] = comb_o[nc - 1];
     }
-    for (int x = 0; x < o.width; x++) {
-      const double p = ls + a0 + aw * x / o.width;
-      const int64_t i0 = static_cast<int64_t>(p);
-      if (i0 + 8 >= static_cast<int64_t>(n) || static_cast<int64_t>(n) - i0 > static_cast<int64_t>(ring_mask) - 8) {
-        row[x] = 0xff000000u;
-        continue;
+    // The picture, in passes over straight arrays (each a loop the compilers vectorise, but the two that pick
+    // samples by index). The line's samples start at whole sample `base`; a pixel's place is counted from there
+    // in float.
+    uint32_t *const out = row;
+    const double p0 = ls + a0;
+    const int64_t base = static_cast<int64_t>(p0);
+    const int span = static_cast<int>(aw + cdel) + 4;  // samples of the line read at most
+    // W: the pixels drawn, the rest stays black. An hsync that came early (noise) ends the line before its right
+    // edge is in: the pixels up to 8 samples before n. None if the line is no longer in the rings.
+    int W = o.width;
+    if (static_cast<int64_t>(n) - base > kLook - 8) W = 0;
+    else if (base + span + 8 >= static_cast<int64_t>(n))
+      W = std::clamp(static_cast<int>(std::ceil((static_cast<double>(n) - 8 - p0) * o.width / aw)), 0, W);
+    std::fill(out + W, out + o.width, 0xff000000u);
+    const float *ly = luma_ring.data() + (base & ring_mask);
+    const cf *lc = chroma_ring.data() + (base & ring_mask);
+    if ((base & ring_mask) + span > ring_mask + 1) {  // across the rings' end: a copy in one piece
+      line_y.resize(span);
+      line_c.resize(span);
+      for (int i = 0; i < span; i++) {
+        line_y[i] = luma_ring[(base + i) & ring_mask];
+        line_c[i] = chroma_ring[(base + i) & ring_mask];
       }
-      const float f = static_cast<float>(p - i0);
-      const float v0 = luma_ring[i0 & ring_mask], v1 = luma_ring[(i0 + 1) & ring_mask];
-      const float y = sign * (v0 + (v1 - v0) * f - sign * blank) * yscale;
-      float r = y, g = y, bl = y;
-      if (col) {
-        const double pc = p + cdel;
-        const int64_t j0 = static_cast<int64_t>(pc);
-        const float fc = static_cast<float>(pc - j0);
-        const cf c0 = chroma_ring[j0 & ring_mask], c1 = chroma_ring[(j0 + 1) & ring_mask];
-        cf c = c0 + (c1 - c0) * fc;
-        if (comb_on) {
-          const int h = x >> 1;
-          if (x & 1) c = c * (1 - 0.5f * (comb_m[h] + comb_m[h + 1])) - 0.5f * (comb_o[h] + comb_o[h + 1]);
-          else c = c * (1 - comb_m[h]) - comb_o[h];
-        }
-        c = c * rot * k_uv;
-        float u = -c.real(), v = -c.imag();
-        if (pal) {
-          if (pal_v) v = -v;
-          const cf cur(u, v);
-          const cf avg = 0.5f * (cur + prev_uv[x]);  // PAL-D: hue errors cancel between lines
-          prev_uv[x] = cur;
-          u = avg.real();
-          v = avg.imag();
-        }
-        r = y + 1.140f * v;
-        g = y - 0.395f * u - 0.581f * v;
-        bl = y + 2.032f * u;
+      ly = line_y.data();
+      lc = line_c.data();
+    }
+    int *pi = px_i.data(), *pj = px_j.data();
+    float *pf = px_f.data(), *pg = px_g.data(), *py = px_y.data(), *pu = px_u.data(), *pv = px_v.data();
+    const float f0 = static_cast<float>(p0 - base), fstep = static_cast<float>(aw / o.width), fdel = static_cast<float>(cdel);
+    for (int x = 0; x < W; x++) {
+      const float p = f0 + fstep * x, pc = p + fdel;
+      pi[x] = static_cast<int>(p);
+      pf[x] = p - static_cast<float>(pi[x]);
+      pj[x] = static_cast<int>(pc);
+      pg[x] = pc - static_cast<float>(pj[x]);
+    }
+    const float ys = sign * yscale, yo = -blank * yscale;  // sign * (v - sign * blank) * yscale
+    for (int x = 0; x < W; x++) {
+      const float v0 = ly[pi[x]], v1 = ly[pi[x] + 1];
+      py[x] = (v0 + (v1 - v0) * pf[x]) * ys + yo;
+    }
+    if (col) {
+      for (int x = 0; x < W; x++) {
+        const cf c0 = lc[pj[x]], c1 = lc[pj[x] + 1];
+        pu[x] = c0.real() + (c1.real() - c0.real()) * pg[x];
+        pv[x] = c0.imag() + (c1.imag() - c0.imag()) * pg[x];
       }
-      const auto q = [](float z) { return static_cast<uint32_t>(std::clamp(z * 255.f, 0.f, 255.f)); };
-      row[x] = 0xff000000u | q(bl) << 16 | q(g) << 8 | q(r);  // bytes R, G, B, X
+      if (comb_on)
+        for (int x = 0; x < W; x++) {
+          const int h = x >> 1, h1 = h + (x & 1);
+          const float m = 1 - 0.5f * (comb_m[h] + comb_m[h1]);
+          const cf co = 0.5f * (comb_o[h] + comb_o[h1]);
+          pu[x] = pu[x] * m - co.real();
+          pv[x] = pv[x] * m - co.imag();
+        }
+      // chroma -> U, V: turned by the burst phase, scaled, negated (above)
+      const float rr = -rot.real() * k_uv, ri = -rot.imag() * k_uv;
+      for (int x = 0; x < W; x++) {
+        const float cr = pu[x], ci = pv[x];
+        pu[x] = cr * rr - ci * ri;
+        pv[x] = cr * ri + ci * rr;
+      }
+      if (pal) {  // PAL-D: hue errors cancel between lines
+        const float vs = pal_v ? -1.f : 1.f;
+        float *qu = prev_u.data(), *qv = prev_v.data();
+        for (int x = 0; x < W; x++) {
+          const float u = pu[x], v = vs * pv[x];
+          pu[x] = 0.5f * (u + qu[x]);
+          pv[x] = 0.5f * (v + qv[x]);
+          qu[x] = u;
+          qv[x] = v;
+        }
+      }
+    } else {
+      std::fill(pu, pu + W, 0.f);
+      std::fill(pv, pv + W, 0.f);
+    }
+    for (int x = 0; x < W; x++) {
+      const float y = py[x], u = pu[x], v = pv[x];
+      const auto q = [](float z) { return static_cast<uint32_t>(static_cast<int>(std::min(std::max(z * 255.f, 0.f), 255.f))); };
+      out[x] = 0xff000000u | q(y + 2.032f * u) << 16 | q(y - 0.395f * u - 0.581f * v) << 8 | q(y + 1.140f * v);  // bytes R, G, B, X
     }
   }
 
   float ring_mean(double from, double to) {
     const int64_t i0 = static_cast<int64_t>(from), i1 = static_cast<int64_t>(to);
-    if (i1 >= static_cast<int64_t>(n) || static_cast<int64_t>(n) - i0 > static_cast<int64_t>(ring_mask)) return NAN;
+    if (i1 >= static_cast<int64_t>(n) || static_cast<int64_t>(n) - i0 > kLook) return NAN;
     float s = 0;
     for (int64_t i = i0; i < i1; i++) s += luma_ring[i & ring_mask];
     return sign * s / static_cast<float>(i1 - i0);
@@ -732,8 +882,9 @@ FrontEnd::FrontEnd(double fs_in, double shift_hz, FrameSink sink, const DecoderO
     const double w = 0.5 - 0.5 * std::cos(2 * M_PI * (i + 0.5) / kHb);
     _h[i] = k == 0 ? 0.5f : static_cast<float>(std::sin(M_PI * k / 2) / (M_PI * k) * w);
   }
-  _wr.assign(kHb - 1 + kTab, 0.f);
-  _wi.assign(kHb - 1 + kTab, 0.f);
+  _wr.assign(kHb + kTab, 0.f);
+  _wi.assign(kHb + kTab, 0.f);
+  for (auto *v : {&_er, &_ei, &_cr, &_ci, &_yr, &_yi}) v->assign(kTab / 2 + kHb + 8, 0.f);
   _dec = new Decoder(_fs_out, std::move(sink), o);
   set_shift(shift_hz);
 }
@@ -777,8 +928,17 @@ void FrontEnd::demod(const cf *xs, size_t n, std::vector<float> &out) {
   while (n > 0) {
     const int m = static_cast<int>(std::min<size_t>(n, kTab));
     // DC: block mean, smoothed across blocks (the adapter's DC line)
-    float sr = 0, si = 0;
-    for (int i = 0; i < m; i++) {
+    // (four sums side by side: one alone waits for its own last add, 1.5 cycles a sample)
+    const float *xf = reinterpret_cast<const float *>(xs);  // re, im, re, im ...
+    f4 s0{}, s1{}, s2{}, s3{};
+    int i4 = 0;
+    for (; i4 + 8 <= m; i4 += 8) {
+      s0 += load4(xf + 2 * i4), s1 += load4(xf + 2 * i4 + 4);
+      s2 += load4(xf + 2 * i4 + 8), s3 += load4(xf + 2 * i4 + 12);
+    }
+    const f4 s = (s0 + s1) + (s2 + s3);
+    float sr = s[0] + s[2], si = s[1] + s[3];
+    for (int i = i4; i < m; i++) {
       sr += xs[i].real();
       si += xs[i].imag();
     }
@@ -800,41 +960,49 @@ void FrontEnd::demod(const cf *xs, size_t n, std::vector<float> &out) {
     _rot /= std::abs(_rot);
     // halfband /2 (or pass through), then the discriminator
     const size_t o0 = out.size();
+    const float *yr = wr, *yi = wi;  // what the discriminator reads: the mixed samples, or every other one filtered
+    int ny = m;
     if (_decimate) {
       const float *r = _wr.data(), *q = _wi.data();
-      int j0 = _phase;
-      const int nout = m - 1 - j0 >= 0 ? (m - 1 - j0) / 2 + 1 : 0;  // windows that end inside this chunk
-      _yr.resize(nout);
-      _yi.resize(nout);
-      for (int j = 0; j < nout; j++) {
-        const int s0 = j0 + 2 * j;
-        float a = 0.5f * r[s0 + kHb / 2], b = 0.5f * q[s0 + kHb / 2];
-        for (int t = 0; t < kHb; t += 2) {
-          a += _h[t] * r[s0 + t];
-          b += _h[t] * q[s0 + t];
+      const int j0 = _phase;
+      ny = m - 1 - j0 >= 0 ? (m - 1 - j0) / 2 + 1 : 0;  // windows that end inside this chunk
+      // Output j's window starts at j0 + 2 j. The filter is zero at its odd places but the centre (0.5) and the
+      // same from both ends: even and odd places as straight arrays, six products over the even for each output, four
+      // outputs at a time (vec.h; past ny the last group works on what the arrays held, and is not used).
+      if (ny > 0) {
+        float *er = _er.data(), *ei = _ei.data(), *cr = _cr.data(), *ci = _ci.data();
+        for (int e = 0; e < ny + kHb / 2; e++) {  // (the odd places: the centres from kHb / 4 on, one past the windows at the end)
+          er[e] = r[j0 + 2 * e];
+          cr[e] = r[j0 + 2 * e + 1];
+          ei[e] = q[j0 + 2 * e];
+          ci[e] = q[j0 + 2 * e + 1];
         }
-        _yr[j] = a;
-        _yi[j] = b;
+        for (int j = 0; j < ny; j += 4) {
+          f4 a = 0.5f * load4(cr + j + kHb / 4), b = 0.5f * load4(ci + j + kHb / 4);
+          for (int t = 0; t < kHb / 4 + 1; t++) {
+            a += _h[2 * t] * (load4(er + j + t) + load4(er + j + kHb / 2 - t));
+            b += _h[2 * t] * (load4(ei + j + t) + load4(ei + j + kHb / 2 - t));
+          }
+          store4(_yr.data() + j, a);
+          store4(_yi.data() + j, b);
+        }
       }
-      _phase = j0 + 2 * nout - m;  // where the next window starts, relative to the next chunk
+      yr = _yr.data(), yi = _yi.data();
+      _phase = j0 + 2 * ny - m;  // where the next window starts, relative to the next chunk
       std::memmove(_wr.data(), _wr.data() + m, H * sizeof(float));
       std::memmove(_wi.data(), _wi.data() + m, H * sizeof(float));
-    } else {
-      _yr.assign(wr, wr + m);
-      _yi.assign(wi, wi + m);
     }
-    const int ny = static_cast<int>(_yr.size());
     out.resize(o0 + ny);
     float *d = out.data() + o0;
     float lr = _prev.real(), li = _prev.imag();
     if (ny > 0) {
-      d[0] = atan2_bf(_yi[0] * lr - _yr[0] * li, _yr[0] * lr + _yi[0] * li) * k;
+      d[0] = atan2_bf(yi[0] * lr - yr[0] * li, yr[0] * lr + yi[0] * li) * k;
       for (int j = 1; j < ny; j++) {
-        const float re = _yr[j] * _yr[j - 1] + _yi[j] * _yi[j - 1];
-        const float im = _yi[j] * _yr[j - 1] - _yr[j] * _yi[j - 1];
+        const float re = yr[j] * yr[j - 1] + yi[j] * yi[j - 1];
+        const float im = yi[j] * yr[j - 1] - yr[j] * yi[j - 1];
         d[j] = atan2_bf(im, re) * k;
       }
-      _prev = cf(_yr[ny - 1], _yi[ny - 1]);
+      _prev = cf(yr[ny - 1], yi[ny - 1]);
     }
     xs += m;
     n -= m;
@@ -842,7 +1010,7 @@ void FrontEnd::demod(const cf *xs, size_t n, std::vector<float> &out) {
 }
 
 void FrontEnd::decode(const float *d, size_t n) {
-  for (size_t i = 0; i < n; i++) _dec->push(d[i]);
+  _dec->run(d, n);
 }
 
 void FrontEnd::feed(const cf *xs, size_t n) {

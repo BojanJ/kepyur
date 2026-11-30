@@ -2,6 +2,9 @@
 //   kp_live --scan [--frames]               scan, then watch the strongest pilot
 //   kp_live --watch 5769 [--frames]         watch one frequency (MHz)
 //   kp_live --test 1 60                     stream test: rate_sel (1 = 40 MS/s, 2 = 20 MS/s), seconds
+//   ... --antennas 2                        both of the adapter's antennas, combined (default 1)
+//   ... --record SECONDS PREFIX             save the first SECONDS of the watch as PREFIX.cs16 + .json (two
+//                                           antennas: + PREFIX-b.cs16), then stop
 //   ... --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 720x480 -framerate 60 -fflags nobuffer -i -
 #include <atomic>
 #include <chrono>
@@ -19,8 +22,9 @@ static std::atomic<bool> g_stop{false};
 
 int main(int argc, char **argv) {
   std::string mode = "scan";
-  double mhz = 5769, secs = 60;
-  int rate = 1;
+  double mhz = 5769, secs = 60, rec_secs = 0;
+  std::string rec_prefix;
+  int rate = 1, antennas = 1;
   bool frames = false;
   for (int i = 1; i < argc; i++) {
     const std::string k = argv[i];
@@ -28,8 +32,14 @@ int main(int argc, char **argv) {
     else if (k == "--watch" && i + 1 < argc) { mode = "watch"; mhz = std::atof(argv[++i]); }
     else if (k == "--test" && i + 2 < argc) { mode = "test"; rate = std::atoi(argv[++i]); secs = std::atof(argv[++i]); }
     else if (k == "--frames") frames = true;
+    else if (k == "--antennas" && i + 1 < argc) antennas = std::atoi(argv[++i]);
+    else if (k == "--record" && i + 2 < argc) { rec_secs = std::atof(argv[++i]); rec_prefix = argv[++i]; }
     else if (k == "-v") set_log_debug(true);
-    else { std::fprintf(stderr, "usage: kp_live [--scan | --watch MHZ | --test RATE_SEL SECONDS] [--frames] [-v]\n"); return 2; }
+    else {
+      std::fprintf(stderr, "usage: kp_live [--scan | --watch MHZ | --test RATE_SEL SECONDS] [--antennas 1|2] "
+                           "[--record SECONDS PREFIX] [--frames] [-v]\n");
+      return 2;
+    }
   }
   std::signal(SIGINT, [](int) { g_stop = true; });
   std::signal(SIGTERM, [](int) { g_stop = true; });
@@ -46,6 +56,8 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "open failed: %s\n", e.what());
     return 1;
   }
+  radio.set_antennas(antennas);
+  if (rec_secs > 0) radio.record(rec_secs, rec_prefix);
   if (mode == "scan") radio.scan();
   else if (mode == "watch") radio.watch(mhz * 1e6);
   else radio.stream_test(rate, secs);
@@ -55,6 +67,12 @@ int main(int argc, char **argv) {
     const std::string st = radio.status_json();
     std::fprintf(stderr, "%s\n", st.c_str());
     if (mode == "test" && st.find("\"done\":true") != std::string::npos) break;
+    // a recording: stop once its .json is there (written last)
+    if (rec_secs > 0)
+      if (FILE *j = std::fopen((rec_prefix + ".json").c_str(), "r")) {
+        std::fclose(j);
+        break;
+      }
     if (mode == "test" && std::chrono::steady_clock::now() - t0 > std::chrono::duration<double>(secs + 30)) break;
   }
   radio.close();
