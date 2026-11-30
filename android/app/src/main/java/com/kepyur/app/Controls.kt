@@ -16,6 +16,10 @@ class Controls(ctx: Context, private val onTune: () -> Unit, private val onStats
     }
     private val away = Runnable { animate().alpha(0f).setDuration(dur(300)).withEndAction { visibility = GONE }.start() }
 
+    private lateinit var statsIcon: ImageView
+
+    private fun tinted(icon: Int) = context.getDrawable(icon)!!.mutate().apply { setTint(K.TEXT) }
+
     private fun item(icon: Int, heightDp: Float, desc: String, click: () -> Unit, label: () -> View) = LinearLayout(context).apply {
         gravity = Gravity.CENTER_VERTICAL
         background = box(K.RAISED, 12f, context, K.BUTTON_LINE)
@@ -23,7 +27,7 @@ class Controls(ctx: Context, private val onTune: () -> Unit, private val onStats
         contentDescription = desc
         isClickable = true
         setOnClickListener { reveal(); click() }
-        addView(ImageView(context).apply { setImageDrawable(context.getDrawable(icon)!!.mutate().apply { setTint(K.TEXT) }) },
+        addView(ImageView(context).apply { setImageDrawable(tinted(icon)) },
             LayoutParams(context.dpi(20f), context.dpi(20f)).apply { marginEnd = context.dpi(8f) })
         addView(label())
     }.also { addView(it, LayoutParams(context.dpi(150f), context.dpi(heightDp)).apply { if (childCount > 0) topMargin = context.dpi(8f) }) }
@@ -44,8 +48,14 @@ class Controls(ctx: Context, private val onTune: () -> Unit, private val onStats
                 addView(channel)
             }
         }
-        item(R.drawable.ic_eye, 52f, "Stats", onStats) { word("Stats") }
+        statsIcon = item(R.drawable.ic_eye_off, 52f, "Stats, off", onStats) { word("Stats") }.getChildAt(0) as ImageView
         item(R.drawable.ic_gear, 52f, "Settings", onSettings) { word("Settings") }
+    }
+
+    /** Eye when the stats are showing, crossed out when not. */
+    fun setStats(on: Boolean) {
+        statsIcon.setImageDrawable(tinted(if (on) R.drawable.ic_eye else R.drawable.ic_eye_off))
+        (statsIcon.parent as View).contentDescription = if (on) "Stats, on" else "Stats, off"
     }
 
     fun setChannel(name: String) { if (channel.text != name) channel.text = name }

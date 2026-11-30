@@ -27,10 +27,8 @@ fun statsLines(s: RadioStatus): List<String> =
     listOf("CPU ${Math.round(s.dspLoad * 100)} %", "DROP ${s.dropped} / ${s.decodeDropped}") +
         s.latency.map { "${it.key} ${Math.round(it.value)} ms" } + "GAIN ${Math.round(s.gainDb)} dB"
 
-/** Channel, antenna bars, FPS and LAT drawn straight on the picture (KTelemetry canvas); [stats] adds detail lines (Stats button). */
+/** Channel, antenna bars, FPS and LAT drawn straight on the picture (KTelemetry canvas). */
 class Readout(ctx: Context) : View(ctx) {
-    var stats: List<String> = emptyList()
-        set(v) { if (v != field) { field = v; requestLayout(); invalidate() } }
     private var v: VideoState? = null
     private var p = Placement.LEFT_STACK
     private val d = ctx.dp(1f)
@@ -58,13 +56,11 @@ class Readout(ctx: Context) : View(ctx) {
         val s = v
         if (s == null) { setMeasuredDimension(0, 0); return }
         if (stack) {
-            // heading, then one 20 dp row per antenna, FPS, LAT and stat line, with a 4 dp gap before FPS
-            val rows = s.antennas.size + 2 + stats.size
+            // heading, then one 20 dp row per antenna, FPS and LAT, with a 4 dp gap before FPS
+            val rows = s.antennas.size + 2
             setMeasuredDimension((128 * d).toInt(), ((33 + 20 * (rows - 1) + 4 + 4) * d).toInt())
         } else {
-            // stat lines centred under the top line, over the bottom one
-            val w = maxOf(lineWidth(s), stats.maxOfOrNull { text.measureText(it) } ?: 0f)
-            setMeasuredDimension(w.toInt() + 1, (20 * d * (1 + stats.size)).toInt())
+            setMeasuredDimension(lineWidth(s).toInt() + 1, (20 * d).toInt())
         }
     }
 
@@ -92,14 +88,8 @@ class Readout(ctx: Context) : View(ctx) {
             y += 4 * d
             kv(c, "FPS", s.fps, s.fpsTone, 0f, y, 128 * d, true); y += 20 * d
             kv(c, "LAT", s.lat, s.latTone, 0f, y, 128 * d, true)
-            text.color = K.TEXT2
-            for (t in stats) { y += 20 * d; c.drawText(t, 0f, y, text) }
         } else {
-            val top = p == Placement.TOP_LINE
-            text.color = K.TEXT2; text.textAlign = Paint.Align.CENTER
-            stats.forEachIndexed { i, t -> c.drawText(t, width / 2f, (14 + 20 * (if (top) i + 1 else i)) * d, text) }
-            text.textAlign = Paint.Align.LEFT
-            val y = (14 + if (top) 0 else 20 * stats.size) * d
+            val y = 14 * d
             var x = (width - lineWidth(s)) / 2f
             head.color = K.TEXT; c.drawText(s.channel, x, y, head); x += head.measureText(s.channel)
             for (a in s.antennas) {

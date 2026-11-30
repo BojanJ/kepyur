@@ -23,6 +23,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.util.TypedValue
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
@@ -30,6 +31,7 @@ import android.view.WindowManager
 import android.view.animation.AccelerateInterpolator
 import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
+import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONObject
 import java.util.concurrent.Executors
@@ -68,6 +70,7 @@ class MainActivity : Activity() {
     private lateinit var video: SurfaceView
     private lateinit var pictureLayer: FrameLayout   // one layer so the channel panel can slide the picture and its overlays together
     private lateinit var readout: Readout
+    private lateinit var stats: TextView
     private lateinit var controls: Controls
     private var statsOn = false   // not saved
     private lateinit var stripes: EdgeStripes
@@ -420,9 +423,9 @@ class MainActivity : Activity() {
         val v = tracker.update(rs, SystemClock.elapsedRealtime(), unplugged)
         val letterboxDp = (root.width - videoFrame.width) / 2f / resources.displayMetrics.density
         placeReadout(prefs.readoutPos, letterboxDp).let { if (it != placement) { placement = it; placeReadoutView(); chrome.lineAbove(it == Placement.TOP_LINE) } }
-        readout.visibility = if ((prefs.readout || statsOn) && !panelShown) View.VISIBLE else View.GONE   // Stats shows it
-        readout.stats = if (statsOn) statsLines(rs) else emptyList()
+        readout.visibility = if (prefs.readout && !panelShown) View.VISIBLE else View.GONE
         readout.show(v, placement)
+        placeStats(rs)
         controls.setChannel(v.channel.substringBefore(" ·"))
         placeControls(letterboxDp)
         stripes.show(v.left, v.right, v.pulse)
@@ -512,10 +515,15 @@ class MainActivity : Activity() {
         readout = Readout(this)
         root.addView(readout, FrameLayout.LayoutParams(-2, -2))
         placeReadoutView()
+        stats = TextView(this).apply {
+            typeface = Fonts.mono(context, 600); setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f); setTextColor(K.TEXT2)
+            setShadowLayer(dp(2f), 0f, dp(1f), K.VOID); lineHeight = dpi(20f); visibility = View.GONE
+        }
+        root.addView(stats, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply { setMargins(dpi(14f), dpi(14f), 0, 0) })
         // under the controls, so Tune, Stats and Settings stay reachable while it is up
         findVideo = FindVideoSheet(this, { scanFor(it) }, { openTune() }, { pick(it) })
         root.addView(findVideo, FrameLayout.LayoutParams(-1, -1))
-        controls = Controls(this, { showPanel(true) }, { statsOn = !statsOn }, { openSettings() })
+        controls = Controls(this, { showPanel(true) }, { statsOn = !statsOn; controls.setStats(statsOn) }, { openSettings() })
         root.addView(controls, FrameLayout.LayoutParams(-2, -2))
 
         // width 0 until the first layout sizes it, so it never flashes in
@@ -586,6 +594,17 @@ class MainActivity : Activity() {
         root.addView(s, root.indexOfChild(card), FrameLayout.LayoutParams(-1, -1))   // above the sheets, under the status card
     }
 
+    /** Stats in the screen's top-left corner, under the readout when that is stacked there too. */
+    private fun placeStats(rs: RadioStatus) {
+        stats.visibility = if (statsOn && !panelShown) View.VISIBLE else View.GONE
+        if (!statsOn) return
+        stats.text = statsLines(rs).joinToString("\n")
+        val under = placement == Placement.LEFT_STACK && readout.visibility == View.VISIBLE
+        val top = if (under) dpi(14f) + readout.measuredHeight + dpi(8f) else dpi(14f)
+        val lp = stats.layoutParams as FrameLayout.LayoutParams
+        if (lp.topMargin != top) { lp.topMargin = top; stats.layoutParams = lp }
+    }
+
     private fun placeReadoutView() {
         val lp = readout.layoutParams as FrameLayout.LayoutParams
         lp.gravity = when (placement) {
@@ -623,7 +642,7 @@ class MainActivity : Activity() {
 
     private fun showPanel(show: Boolean) {
         panelShown = show
-        if (show) { controls.hide(); readout.visibility = View.GONE }   // render brings the readout back
+        if (show) { controls.hide(); readout.visibility = View.GONE; stats.visibility = View.GONE }   // render brings them back
         val ms = dur(if (show) 240 else 200)
         val ip = if (show) decel else accel
         panel.animate().translationX(if (show) 0f else panelWidth().toFloat()).setDuration(ms).setInterpolator(ip).start()
