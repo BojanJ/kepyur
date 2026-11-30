@@ -1,6 +1,7 @@
 package com.kepyur.app
 
 import org.json.JSONObject
+import kotlin.math.min
 
 data class Pilot(val kind: Int, val mhz: Double, val name: String, val std: String, val bars: Int, val ageS: Long)
 data class Watch(val kind: Int, val mhz: Double, val name: String, val locked: Boolean, val fps: Double, val bars: Int,
@@ -8,7 +9,8 @@ data class Watch(val kind: Int, val mhz: Double, val name: String, val locked: B
 data class RadioStatus(val mode: String, val freqHz: Double, val scanStep: Int, val scanSteps: Int, val watch: Watch?,
                        val antSnrDb: List<Double>, val snrDb: Double?, val frameAgeMs: Long?, val pilots: List<Pilot>,
                        val dspLoad: Double, val dropped: Long, val decodeDropped: Long, val gainDb: Double,
-                       val latency: Map<String, Double>, val chip: String, val usb3: Boolean)
+                       val latency: Map<String, Double>, val chip: String, val usb3: Boolean,
+                       val vtxTemp: Int? = null, val vtxHot: Boolean = false)  // HDZero VTX: level 0..8, heat protect on
 
 private fun kindOf(s: String) = if (s == "hdzero") Native.HDZERO else Native.ANALOG
 
@@ -28,9 +30,11 @@ fun parseStatus(json: String): RadioStatus {
                   p.optInt("bars"), p.optLong("age_s"))
         }
     } ?: emptyList()
+    // the status packet's byte: bit 7 = the VTX has a sensor, bit 6 = heat protect, bits 3..0 = level 0..8 (hdzero-vtx)
+    val t = o.optJSONObject("link")?.optInt("vtx_temp") ?: 0
     val age = o.optJSONObject("video")?.optLong("frame_age_ms", -1)?.takeIf { it >= 0 }  // -1: no frame yet
     return RadioStatus(o.optString("mode", "idle"), o.optDouble("freq_hz", 0.0), o.optInt("scan_step"), o.optInt("scan_steps"),
         w, ant, if (o.has("snr_db")) o.optDouble("snr_db") else null, age, pilots, o.optDouble("dsp_load", 0.0),
         o.optLong("dropped"), o.optLong("decode_dropped"), o.optDouble("gain_db", 0.0), lat, o.optString("chip"),
-        o.optBoolean("usb3"))
+        o.optBoolean("usb3"), if (t and 0x80 != 0) min(t and 0xF, 8) else null, t and 0xC0 == 0xC0)
 }

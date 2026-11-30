@@ -13,13 +13,15 @@ const val FPS_DROP = 0.9          // of the highest fps since this lock
 const val STUTTER_MS = 100L
 const val BACK_MS = 1500L
 const val TUNING_MS = 2000L
+const val VTX_HOT_LEVEL = 7       // of 8: about 63 °C on most VTXs, 86 °C on the Freestyle V2 (hdzero-vtx)
 
 enum class Tone { NONE, TEXT, MUTED, ACCENT, CAUTION, CRITICAL }   // edges: worst wins by this order
 data class AntennaRow(val letter: String, val text: String, val fraction: Float, val tone: Tone)
 data class Pill(val title: String, val detail: String, val tone: Tone)
 data class VideoState(val channel: String, val antennas: List<AntennaRow>, val fps: String, val fpsTone: Tone,
                       val lat: String, val latTone: Tone, val left: Tone, val right: Tone, val pulse: Boolean,
-                      val pill: Pill?, val showStatic: Boolean, val stutterMs: Long)  // stutterMs 0 = none
+                      val pill: Pill?, val showStatic: Boolean, val stutterMs: Long,  // stutterMs 0 = none
+                      val temp: String? = null, val tempTone: Tone = Tone.TEXT)     // temp null = no row
 
 class SignalTracker {
     private var tunedAt: Long? = null
@@ -101,7 +103,9 @@ class SignalTracker {
             if (locked) "%.1f".format(Locale.US, w!!.fps) else "—", fpsTone,
             if (locked) "%.0f ms".format(Locale.US, w!!.latencyMs) else "—", latTone,
             // static only until this channel's first picture: after a loss the last frame stays (where it went down)
-            left, right, left == Tone.CRITICAL || right == Tone.CRITICAL, pill, !locked && !lockedSinceTune, stutter)
+            left, right, left == Tone.CRITICAL || right == Tone.CRITICAL, pill, !locked && !lockedSinceTune, stutter,
+            s.vtxTemp?.takeIf { locked && w!!.kind == Native.HDZERO }?.let { "$it/8" },
+            if (s.vtxHot) Tone.CRITICAL else if ((s.vtxTemp ?: 0) >= VTX_HOT_LEVEL) Tone.CAUTION else Tone.TEXT)
     }
 }
 

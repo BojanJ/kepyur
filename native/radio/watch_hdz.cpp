@@ -703,7 +703,7 @@ void Radio::status_hdz(std::ostream &o) {
   for (int i = 1; i < 5 && _osd.have_status; i++)
     if (_osd.status[i] > 0x20 && _osd.status[i] < 0x7f) fc += char(_osd.status[i]);
   o << ",\"link\":{\"packets\":" << _osd.packets << ",\"bad\":" << _osd.bad << ",\"fc\":\"" << fc
-    << "\",\"cols\":" << _osd.cols << ",\"rows\":" << _osd.rows << "}";
+    << "\",\"cols\":" << _osd.cols << ",\"rows\":" << _osd.rows << ",\"vtx_temp\":" << int(_osd.status[6]) << "}";
 }
 
 }  // namespace kp

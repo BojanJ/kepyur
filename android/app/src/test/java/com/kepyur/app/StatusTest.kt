@@ -23,9 +23,17 @@ class StatusTest {
         assertEquals(180L, s.frameAgeMs); assertEquals(Native.HDZERO, s.watch!!.kind)
     }
 
+    @Test fun parse_vtx_temp_byte() {
+        fun t(b: Int) = parseStatus("""{"mode":"watch","link":{"vtx_temp":$b},"pilots":[]}""")
+        assertEquals(5, t(0x85).vtxTemp); assertFalse(t(0x85).vtxHot)
+        assertEquals(8, t(0xCF).vtxTemp); assertTrue(t(0xCF).vtxHot)   // level clamps to 8, bit 6 = heat protect
+        assertNull(t(0x05).vtxTemp); assertFalse(t(0x45).vtxHot)       // bit 7 clear: no sensor
+        assertNull(t(0).vtxTemp)
+    }
+
     @Test fun parse_idle_without_optional_keys() {
         val s = parseStatus("""{"mode":"idle","pilots":[]}""")
         assertNull(s.watch); assertTrue(s.antSnrDb.isEmpty()); assertNull(s.snrDb); assertNull(s.frameAgeMs)
-        assertEquals(0, s.scanSteps)
+        assertEquals(0, s.scanSteps); assertNull(s.vtxTemp)
     }
 }

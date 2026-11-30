@@ -23,6 +23,16 @@ class SignalTest {
         assertEquals(Tone.TEXT, v.fpsTone); assertEquals(Tone.TEXT, v.latTone); assertFalse(v.pulse); assertEquals(0L, v.stutterMs)
     }
 
+    @Test fun vtx_temp_only_on_a_locked_hdzero_link() {
+        val hdz = st(kind = Native.HDZERO)
+        assertEquals("5/8", SignalTracker().update(hdz.copy(vtxTemp = 5), 0, false).temp)
+        assertNull(SignalTracker().update(hdz, 0, false).temp)                                     // no sensor
+        assertNull(SignalTracker().update(st(kind = Native.HDZERO, locked = false).copy(vtxTemp = 5), 0, false).temp)
+        assertNull(SignalTracker().update(st().copy(vtxTemp = 5), 0, false).temp)                  // analog
+        assertEquals(Tone.CAUTION, SignalTracker().update(hdz.copy(vtxTemp = 7), 0, false).tempTone)
+        assertEquals(Tone.CRITICAL, SignalTracker().update(hdz.copy(vtxTemp = 8, vtxHot = true), 0, false).tempTone)
+    }
+
     @Test fun weak_b_amber_right_only() {
         val v = SignalTracker().update(st(ant = listOf(24.0, 9.0)), 0, false)
         assertEquals(Tone.NONE, v.left); assertEquals(Tone.CAUTION, v.right)

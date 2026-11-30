@@ -27,7 +27,7 @@ fun statsLines(s: RadioStatus): List<String> =
     listOf("CPU ${Math.round(s.dspLoad * 100)} %", "DROP ${s.dropped} / ${s.decodeDropped}") +
         s.latency.map { "${it.key} ${Math.round(it.value)} ms" } + "GAIN ${Math.round(s.gainDb)} dB"
 
-/** Channel, antenna bars, FPS and LAT drawn straight on the picture (KTelemetry canvas). */
+/** Channel, antenna bars, FPS, LAT and the HDZero VTX's TEMP drawn straight on the picture (KTelemetry canvas). */
 class Readout(ctx: Context) : View(ctx) {
     private var v: VideoState? = null
     private var p = Placement.LEFT_STACK
@@ -49,15 +49,16 @@ class Readout(ctx: Context) : View(ctx) {
     private fun lineWidth(s: VideoState): Float {
         var w = head.measureText(s.channel)
         for (a in s.antennas) w += 18 * d + text.measureText(a.letter) + 6 * d + 32 * d + 6 * d + text.measureText(a.text)
-        return w + 18 * d + text.measureText("FPS " + s.fps) + 18 * d + text.measureText("LAT " + s.lat)
+        w += 18 * d + text.measureText("FPS " + s.fps) + 18 * d + text.measureText("LAT " + s.lat)
+        return s.temp?.let { w + 18 * d + text.measureText("TEMP $it") } ?: w
     }
 
     override fun onMeasure(wSpec: Int, hSpec: Int) {
         val s = v
         if (s == null) { setMeasuredDimension(0, 0); return }
         if (stack) {
-            // heading, then one 20 dp row per antenna, FPS and LAT, with a 4 dp gap before FPS
-            val rows = s.antennas.size + 2
+            // heading, then one 20 dp row per antenna, FPS, LAT and TEMP, with a 4 dp gap before FPS
+            val rows = s.antennas.size + if (s.temp != null) 3 else 2
             setMeasuredDimension((128 * d).toInt(), ((33 + 20 * (rows - 1) + 4 + 4) * d).toInt())
         } else {
             setMeasuredDimension(lineWidth(s).toInt() + 1, (20 * d).toInt())
@@ -87,7 +88,8 @@ class Readout(ctx: Context) : View(ctx) {
             }
             y += 4 * d
             kv(c, "FPS", s.fps, s.fpsTone, 0f, y, 128 * d, true); y += 20 * d
-            kv(c, "LAT", s.lat, s.latTone, 0f, y, 128 * d, true)
+            kv(c, "LAT", s.lat, s.latTone, 0f, y, 128 * d, true); y += 20 * d
+            s.temp?.let { kv(c, "TEMP", it, s.tempTone, 0f, y, 128 * d, true) }
         } else {
             val y = 14 * d
             var x = (width - lineWidth(s)) / 2f
@@ -101,7 +103,8 @@ class Readout(ctx: Context) : View(ctx) {
             }
             x += 18 * d
             x = kv(c, "FPS ", s.fps, s.fpsTone, x, y, 0f, false) + 18 * d
-            kv(c, "LAT ", s.lat, s.latTone, x, y, 0f, false)
+            x = kv(c, "LAT ", s.lat, s.latTone, x, y, 0f, false) + 18 * d
+            s.temp?.let { kv(c, "TEMP ", it, s.tempTone, x, y, 0f, false) }
         }
     }
 
