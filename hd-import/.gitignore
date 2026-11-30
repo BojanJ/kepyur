@@ -1,0 +1,10 @@
+docs/
+spike/
+native/build/
+__pycache__/
+native/build*/
+.gradle/
+.cxx/
+local.properties
+logs/
+android/**/build/
