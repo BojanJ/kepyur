@@ -100,14 +100,15 @@ class SignalTracker {
         return VideoState(ch, antennas,
             if (locked) "%.1f".format(Locale.US, w!!.fps) else "—", fpsTone,
             if (locked) "%.0f ms".format(Locale.US, w!!.latencyMs) else "—", latTone,
-            left, right, left == Tone.CRITICAL || right == Tone.CRITICAL, pill, !locked, stutter)
+            // static only until this channel's first picture: after a loss the last frame stays (where it went down)
+            left, right, left == Tone.CRITICAL || right == Tone.CRITICAL, pill, !locked && !lockedSinceTune, stutter)
     }
 }
 
 enum class AppState { NO_ADAPTER, PERMISSION, SWITCHING, OPENING, RUNNING, USB2, ERROR }
 enum class Sheet { STATUS_CARD, FIND_VIDEO, NONE }
 
-// Unplugged mid-flight keeps the video view (static, red edges, pill) instead of the start-up card.
+// Unplugged mid-flight keeps the video view (last frame, red edges, pill) instead of the start-up card.
 fun sheetFor(state: AppState, mode: String, panelOpen: Boolean, flying: Boolean): Sheet = when {
     state == AppState.NO_ADAPTER && flying -> Sheet.NONE
     state != AppState.RUNNING -> Sheet.STATUS_CARD

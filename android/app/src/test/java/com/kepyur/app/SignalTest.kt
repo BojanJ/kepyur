@@ -124,7 +124,8 @@ class SignalTest {
         t.update(st(), 500, false)
         val v = t.update(st(locked = false), 3000, false)
         assertEquals(Pill("Signal lost", "picture returns by itself", Tone.CRITICAL), v.pill)
-        assertEquals(Tone.CRITICAL, v.left); assertEquals(Tone.CRITICAL, v.right); assertTrue(v.pulse); assertTrue(v.showStatic)
+        assertEquals(Tone.CRITICAL, v.left); assertEquals(Tone.CRITICAL, v.right); assertTrue(v.pulse)
+        assertFalse(v.showStatic)  // the last frame stays: where it went down
         assertTrue(v.antennas.all { it.text == "lost" && it.fraction == 0f && it.tone == Tone.CRITICAL })
         assertEquals("—", v.fps); assertEquals("—", v.lat)
     }
@@ -145,8 +146,17 @@ class SignalTest {
         t.update(st(), 0, false)
         val v = t.update(st(), 500, true)
         assertEquals(Pill("Adapter unplugged", "plug it back in", Tone.CRITICAL), v.pill)
-        assertEquals(Tone.CRITICAL, v.left); assertEquals(Tone.CRITICAL, v.right); assertTrue(v.showStatic)
+        assertEquals(Tone.CRITICAL, v.left); assertEquals(Tone.CRITICAL, v.right); assertFalse(v.showStatic)
         assertTrue(v.antennas.all { it.text == "lost" }); assertTrue(v.pulse)
+    }
+
+    @Test fun static_only_before_a_picture() {
+        val t = SignalTracker()
+        t.tuned(0)
+        assertTrue(t.update(st(locked = false), 3000, true).showStatic)   // unplugged before any picture
+        t.update(st(), 3500, false)
+        t.tuned(4000)                                                       // a new channel: static until it locks
+        assertTrue(t.update(st(locked = false), 4500, false).showStatic)
     }
 
     @Test fun worst_wins() {
