@@ -91,6 +91,33 @@ static void test_scan_back_to_blind_watch() {
   assert(next_watch(list, 5700e6, Kind::Hdz, kT0).hz == 5800e6);
 }
 
+static void test_scan_drops_gone_channel() {
+  // watched R1 before a rescan of both systems; this scan saw only an analog pilot: R1 is off the air
+  std::vector<Pilot> list{H("R1", 5658e6, -20, kNow - 120000)};
+  merge_pilots(list, {A(5800e6, 30, kNow)});
+  assert(drop_gone(list, 5658e6, Kind::Hdz, kBoth, kT0));
+  assert(list.size() == 1 && list[0].kind == Kind::Analog);
+  assert(next_watch(list, 0, Kind::Hdz, kT0).hz == 5800e6);  // then the best of this scan
+  // nothing seen at all: nothing to resume, go idle
+  std::vector<Pilot> none{H("R1", 5658e6, -20, kNow - 120000)};
+  assert(drop_gone(none, 5658e6, Kind::Hdz, kBoth, kT0) && none.empty() && next_watch(none, 0, Kind::Hdz, kT0).hz == 0);
+  // a channel tuned by hand (never listed) that this scan didn't see either
+  std::vector<Pilot> blind;
+  assert(drop_gone(blind, 5700e6, Kind::Analog, kAnalog, kT0));
+}
+
+static void test_scan_keeps_channel_still_there_or_not_scanned() {
+  // seen again in this scan: kept
+  std::vector<Pilot> list{H("R1", 5658e6, -20, kNow - 120000)};
+  merge_pilots(list, {H("R1", 5658e6, -21, kNow)});
+  assert(!drop_gone(list, 5658e6, Kind::Hdz, kBoth, kT0) && list.size() == 1);
+  // its system wasn't scanned (an analog-only rescan while on HDZero): kept
+  std::vector<Pilot> h{H("R1", 5658e6, -20, kNow - 120000)};
+  assert(!drop_gone(h, 5658e6, Kind::Hdz, kAnalog, kT0) && h.size() == 1);
+  // nothing was watched: nothing to drop
+  assert(!drop_gone(h, 0, Kind::Analog, kBoth, kT0) && h.size() == 1);
+}
+
 static void test_scan_both_systems() {
   // most bars first, HDZero before analog among equals
   std::vector<Pilot> list;
@@ -189,6 +216,8 @@ int main() {
   test_scan_old_pilots_not_auto_watched();
   test_scan_back_to_blind_watch();
   test_scan_both_systems();
+  test_scan_drops_gone_channel();
+  test_scan_keeps_channel_still_there_or_not_scanned();
   test_snr_bars();
   test_fault_window();
   test_evm_bars();

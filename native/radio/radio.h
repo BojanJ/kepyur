@@ -63,7 +63,8 @@ public:
   // Scan the systems asked for (kAnalog, kHdz or kBoth; HDZero's R1..R8 first, then the analog sweep), then
   // watch (rules.h next_watch): the pilot at prefer_hz / prefer_kind if listed (prefer_hz 0: what is being
   // watched), else the best seen in this scan, else prefer_hz anyway, else idle. The list keeps what earlier
-  // scans found.
+  // scans found, except that pilot when a whole scan of its system no longer sees it (rules.h drop_gone): then
+  // it is dropped and not watched.
   void scan(int systems = kBoth, double prefer_hz = 0, Kind prefer_kind = Kind::Analog);
   // Tune to hz and decode it as `kind`. Needs no scan and nothing has to be there.
   void watch(double hz, Kind kind);

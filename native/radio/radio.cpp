@@ -530,6 +530,11 @@ void Radio::scan_found(const std::vector<Pilot> &found) {
   std::lock_guard<std::mutex> l(_m);
   merge_pilots(_pilots, found);
   if (_step < _plan.size() || _mode_epoch != _epoch_seen) return;  // (a mode asked for meanwhile stands)
+  // the channel watched before the scan, not seen in it: off the air, not listed or resumed (a Stop keeps it)
+  if (drop_gone(_pilots, _resume_hz, _resume_kind, _scan_systems, _scan_t0_ms)) {
+    KP_LOGI("scan: %.0f MHz %s not seen again, dropped", _resume_hz / 1e6, kind_name(_resume_kind));
+    _resume_hz = 0;
+  }
   const Next n = next_watch(_pilots, _resume_hz, _resume_kind, _scan_t0_ms);
   KP_LOGI("scan: done, %zu pilot(s) listed%s", _pilots.size(), n.hz > 0 ? ", watching" : "");
   if (n.hz > 0) {

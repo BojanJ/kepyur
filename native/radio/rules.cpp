@@ -38,6 +38,15 @@ Next next_watch(const std::vector<Pilot> &list, double resume_hz, Kind resume_ki
   return {resume_hz > 0 ? resume_hz : 0, resume_kind};
 }
 
+bool drop_gone(std::vector<Pilot> &list, double resume_hz, Kind resume_kind, int systems, int64_t scan_t0_ms) {
+  if (resume_hz <= 0 || !(systems & (resume_kind == Kind::Hdz ? kHdz : kAnalog))) return false;
+  const auto same = [&](const Pilot &p) { return p.kind == resume_kind && std::fabs(p.hz - resume_hz) < 4e6; };
+  if (std::any_of(list.begin(), list.end(), [&](const Pilot &p) { return same(p) && p.seen_ms >= scan_t0_ms; }))
+    return false;
+  list.erase(std::remove_if(list.begin(), list.end(), same), list.end());
+  return true;
+}
+
 void FaultWindow::add(int64_t now_ms) {
   t_.push_back(now_ms);
   while (t_.size() > 3) t_.pop_front();

@@ -49,6 +49,11 @@ struct Next {
 };
 Next next_watch(const std::vector<Pilot> &list, double resume_hz, Kind resume_kind, int64_t scan_t0_ms);
 
+// After a whole scan: the channel watched before it (resume_hz, resume_kind) is off the air when its system was
+// scanned and nothing of that kind within 4 MHz was seen since scan_t0_ms. Then its row is dropped from `list` and
+// true says not to resume it (next_watch with resume_hz 0: the best of this scan, else idle).
+bool drop_gone(std::vector<Pilot> &list, double resume_hz, Kind resume_kind, int systems, int64_t scan_t0_ms);
+
 // Stream restarts during a watch: unstable at 3 or more within the last 5 s.
 class FaultWindow {
  public:

@@ -20,7 +20,8 @@ object Native {
     const val SCAN_BOTH = 3
     /** Scan for [systems] into the one list of pilots (status "pilots", each with its "kind"), then watch: the pilot at
      *  [preferHz] / [preferKind] if listed (0: what is being watched), else the best of this scan, else [preferHz]
-     *  anyway, else idle. */
+     *  anyway, else idle. A watched channel a whole scan of its system no longer sees is dropped from the list and
+     *  not watched again (radio.h scan). */
     @JvmStatic external fun scan(systems: Int, preferHz: Double, preferKind: Int)
     /** End a scan now: watch what it has found so far, else idle. Does nothing outside a scan. */
     @JvmStatic external fun stopScan()
