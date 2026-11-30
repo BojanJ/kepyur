@@ -114,11 +114,16 @@ the speed of a flat app; with it off, levels 4-5 (1.92-2.05 GHz) are allowed (`t
 -1). The headset's refresh follows the video (60 fps: 120 Hz). The picture and the overlay are
 Android-surface layers the compositor reads itself (`native/quest/`, from kestrel-gnd).
 
-First run, Quest 3S, 2026-11-30, HDZero on two antennas: 60 fps, 120 Hz, about 13 ms. Open: the
-app does not ask for a CPU level yet, and with its own frames cheap Horizon moves the CPU between
-1.65 and 2.21 GHz; the dips to 1.65 GHz drop frames in the front end. Next: ask for
-`XR_EXT_performance_settings` CPU sustained-high at session start. (`debug.oculus.cpuLevel`, if set
-over adb, pins the CPU until a reboot and hides all of this.)
+First run, Quest 3S, 2026-11-30, HDZero on two antennas: 60 fps, 120 Hz, about 13 ms. The app runs
+on cpu3-5 alone (the `immersive` cpuset) and the radio's threads take 2.4 of those three cores at
+1.92 GHz (`/proc/PID/task/TID/schedstat`: each waits a fifth of its time for a core; the status line's
+per-thread `cpu %` does not show it). Unasked, Horizon picks the CPU level by utilization (`crcs` in
+logcat: "Clock levels changed"): 1.92 GHz with dips to 1.65 several times a minute and to 1.38 GHz
+during each adapter reopen, and every large run of dropped front-end blocks (4 in 10 min, 105-918
+blocks) fell on a dip. So the app asks for `XR_EXT_performance_settings` CPU sustained-high when the
+session begins: 2 min after, the level stayed at 4 (1.92 GHz, cores 86 % busy), nothing dropped,
+two reopens included. Not measured: longer, in flight, with passthrough on. The margin is still
+thin. (`debug.oculus.cpuLevel`, if set over adb, pins the CPU until a reboot and hides all of this.)
 
 ## Desktop bench
 

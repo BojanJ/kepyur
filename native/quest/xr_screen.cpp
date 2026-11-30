@@ -55,6 +55,7 @@ struct XrScreen::Impl {
     std::vector<float> rates;
     float rate_asked = 0;
     PFN_xrRequestDisplayRefreshRateFB request_rate = nullptr;
+    PFN_xrPerfSettingsSetPerformanceLevelEXT set_perf = nullptr;   // null: XR_EXT_performance_settings not offered
     uint64_t frames = 0, rendered = 0;
     // From other threads.
     std::atomic<bool> view_passthrough{false}, menu_request{false};
@@ -168,6 +169,8 @@ bool XrScreen::init(JavaVM* vm, jobject activity) {
     if (d.passthrough_available) exts.push_back(XR_FB_PASSTHROUGH_EXTENSION_NAME);
     const bool rate_ext = has(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
     if (rate_ext) exts.push_back(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
+    const bool perf_ext = has(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
+    if (perf_ext) exts.push_back(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
     LOG("xr: hand tracking %s, passthrough %s", hand_ext ? "available" : "NOT available",
         d.passthrough_available ? "available" : "NOT available");
     XrInstanceCreateInfoAndroidKHR ai{XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR};
@@ -181,6 +184,9 @@ bool XrScreen::init(JavaVM* vm, jobject activity) {
     ci.enabledExtensionCount = uint32_t(exts.size());
     ci.enabledExtensionNames = exts.data();
     if (!ok(xrCreateInstance(&ci, &d.instance), "create instance")) return false;
+    if (perf_ext)
+        xrGetInstanceProcAddr(d.instance, "xrPerfSettingsSetPerformanceLevelEXT", (PFN_xrVoidFunction*)&d.set_perf);
+    LOG("xr: cpu level request %s", d.set_perf ? "available" : "NOT available");
     XrSystemGetInfo si{XR_TYPE_SYSTEM_GET_INFO};
     si.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
     if (!ok(xrGetSystem(d.instance, &si, &d.system), "get system")) return false;
@@ -330,6 +336,11 @@ void XrScreen::Impl::handle_events() {
                 bi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
                 running = ok(xrBeginSession(session, &bi), "begin session");
                 rate_asked = 0;   // a session begun again is asked again
+                // Unasked, Horizon picks the CPU level by utilization and runs cpu3-5 at 1.38-1.92 GHz, 90-100 %
+                // busy under the radio's threads (2.4 cores of the app's three): blocks dropped at each step down.
+                if (running && set_perf)
+                    ok(set_perf(session, XR_PERF_SETTINGS_DOMAIN_CPU_EXT, XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT),
+                       "cpu level sustained high");
             } else if (state == XR_SESSION_STATE_STOPPING) {
                 xrEndSession(session);
                 running = false;
