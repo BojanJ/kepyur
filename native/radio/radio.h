@@ -111,7 +111,9 @@ public:
   // the screen after the post.
   void note_display(double ms) { _display_ms = static_cast<float>(ms); }
   // For the UI (polled). "watch" (while watching) has the same keys for both systems; the rest is each
-  // system's own detail under its own names.
+  // system's own detail under its own names. watch.locked means a picture is coming: the decoder is locked and
+  // delivered frames in the last second ("video".locked is the decoder's own flag, which HDZero's front end
+  // also raises, half a second at a time, on a transmitter a channel away).
   std::string status_json();
   std::vector<Pilot> pilots();
 #if KP_HDZ

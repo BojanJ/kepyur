@@ -665,7 +665,9 @@ void Radio::log_status_hdz() {
 
 Radio::WatchNow Radio::now_hdz() {
   WatchNow w;
-  w.locked = _vstat.locked;
+  // the front end's lock is its timing alone: on a transmitter a channel away it comes and goes with no frame
+  // ever decoded. Here locked is a picture: frames in the last second too.
+  w.locked = _vstat.locked && _hfps > 0;
   w.fps = _hfps;
   w.bars = w.locked ? evm_bars(static_cast<float>(_vstat.evm_db)) : 0;
   w.load = std::max({_load, _load_b, _fload, _eload, _hdload});

@@ -41,7 +41,9 @@ written before the merge (paths in it are that project's). One radio serves both
   SNR, HDZero from its EVM). Neither scan lists the other system's carrier (checked on recordings of both).
 - **Watch** any frequency as either system (`Radio::watch(hz, kind)`), whether or not a scan found anything there.
 - **Status**: `watch` has the same keys for both systems (kind, channel, locked, fps, bars, antennas, latency,
-  load, drops, USB state); each system's own numbers are beside it (`native/radio/radio.h`).
+  load, drops, USB state); each system's own numbers are beside it (`native/radio/radio.h`). `watch.locked`
+  means a picture is coming; HDZero's own lock flag (`video.locked`) also comes on, with no frames, on a
+  transmitter a channel away.
 - The web version stays analog only: HDZero needs 40 MS/s, WebUSB carries 20.
 
 Until the app's screen is redone the HDZero side is reached through the same list (rows say `HDZero`), and from

@@ -332,7 +332,8 @@ class MainActivity : Activity() {
     private fun render(s: JSONObject) {
         val m = s.optString("mode")
         val video = s.optJSONObject("video")
-        val locked = video?.optBoolean("locked") ?: false
+        // watch.locked: a picture is coming (video.locked is the decoder's own flag, true at times with no frame)
+        val locked = s.optJSONObject("watch")?.optBoolean("locked") ?: (video?.optBoolean("locked") ?: false)
         watchingHz = if (m == "watch") s.optDouble("watch_hz") else watchingHz
         if (m == "watch") watchingKind = if (s.optString("watch_kind") == "hdzero") Native.HDZERO else Native.ANALOG
         // HDZero's OSD (the screen is kept through a lost lock, so it is hidden then)
