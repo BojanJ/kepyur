@@ -120,16 +120,18 @@ void Radio::watch_analog(Bank &b) {
     _fe = std::make_shared<FrontEnd>(b.fs, b.shift_hz, [this](const Frame &f) { on_frame(f); }, o);
     _fe_fs = b.fs;
     _fe_shift = b.shift_hz;
-    bool two, asked;
+    bool two, asked, best;
     {
       std::lock_guard<std::mutex> l(_m);
-      asked = _ants_req == 2;
+      asked = _div_req != Diversity::One;
       two = asked && _paths >= 2;
+      best = two && _div_req == Diversity::Best;
     }
     if (asked && !two) KP_LOGW("radio: one antenna (the adapter has one path)");
-    _combiner = two ? std::make_unique<Combiner>(Combiner::skew_for(b.fs)) : nullptr;
+    _combiner = two ? std::make_unique<Combiner>(Combiner::skew_for(b.fs), best) : nullptr;
     _ants = two ? 2 : 1;
-    if (two) KP_LOGI("radio: two antennas");
+    _ant_active = best ? 0 : -1;
+    if (two) KP_LOGI("radio: two antennas, %s", best ? "the cleaner one at a time" : "combined");
   } else if (b.gen != _gen_seen) {
     // same settings: keep the decoder; it re-phases onto the restarted stream within a few lines
     std::string why;
@@ -154,7 +156,10 @@ void Radio::watch_analog(Bank &b) {
     if (_rec_b) write(_iq_b, _rec_b);
     record_wrote(ns);
   }
-  if (_combiner) _combiner->process(_iq.data(), _iq_b.data(), _iq.size());
+  if (_combiner) {
+    _combiner->process(_iq.data(), _iq_b.data(), _iq.size());
+    if (_ant_active >= 0) _ant_active = _combiner->selected();
+  }
   measure_snr(_iq, b.fs);
   std::vector<float> d;
   {
@@ -317,13 +322,13 @@ void Radio::tick_analog() {
 void Radio::log_status_analog() {
   KP_LOGI("status: watch %.1f MHz, antennas %d (a %.0f b %.0f dB), cpu demod %.0f%% decode %.0f%%, dropped usb "
           "%llu decode %llu, restarts %llu, "
-          "reopens %llu, %s %s lock %.2f fps %.0f, acq %llu lost %llu rephase %llu, cpu time: demod %.0f%% "
+          "reopens %llu, gain retries %u, %s %s lock %.2f fps %.0f, acq %llu lost %llu rephase %llu, cpu time: demod %.0f%% "
           "decode %.0f%%, usb gaps 2/5/8 ms: %llu/%llu/%llu, latency usb queue %.1f demod %.1f decode queue %.1f "
           "decode %.1f field %.1f display %.1f = %.1f ms", _watch_hz / 1e6, _ants.load(), _ant_snr[0],
           _ant_snr[1], _load * 100, _dload * 100,
           (unsigned long long)_dropped.load(), (unsigned long long)_ddropped.load(),
           (unsigned long long)(_rx ? _rx->status().restarts : 0), (unsigned long long)_reopens.load(),
-          _vstats.std_name, _vstats.colour ? "colour" : "grey", _vstats.lock_recent, _fps,
+          _rx ? _rx->status().gain_retries : 0u, _vstats.std_name, _vstats.colour ? "colour" : "grey", _vstats.lock_recent, _fps,
           (unsigned long long)_vstats.acquisitions, (unsigned long long)_vstats.losses,
           (unsigned long long)_vstats.rephases, _cpu * 100, _dcpu * 100,
           (unsigned long long)_usb_gaps[0].load(), (unsigned long long)_usb_gaps[1].load(),

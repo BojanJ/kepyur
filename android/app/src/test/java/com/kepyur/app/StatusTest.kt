@@ -31,6 +31,12 @@ class StatusTest {
         assertNull(t(0).vtxTemp)
     }
 
+    @Test fun parse_ant_active() {  // Diversity "Best": the antenna receiving now
+        assertEquals(1, parseStatus("""{"mode":"watch","ant_snr_db":[24,17],"ant_active":1}""").antActive)
+        assertEquals(0, parseStatus("""{"mode":"watch","ant_snr_db":[24,17],"ant_active":0}""").antActive)
+        assertNull(parseStatus("""{"mode":"watch","ant_snr_db":[24,17]}""").antActive)
+    }
+
     @Test fun parse_idle_without_optional_keys() {
         val s = parseStatus("""{"mode":"idle","pilots":[]}""")
         assertNull(s.watch); assertTrue(s.antSnrDb.isEmpty()); assertNull(s.snrDb); assertNull(s.frameAgeMs)

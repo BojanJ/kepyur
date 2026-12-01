@@ -15,6 +15,7 @@
 #include "datalink.h"
 #include "fft.h"
 #include "resample.h"
+#include "select.h"
 #include "hdz.h"
 #include "tables.h"
 
@@ -340,6 +341,80 @@ void antenna_prep() {
   }
 }
 
+// AntennaSelect: which antenna goes on, when it changes, what comes out.
+namespace sel_test {
+std::vector<int16_t> noise(size_t pairs, double rms, int dc_i, int dc_q, unsigned seed) {
+  std::mt19937 rng(seed);
+  std::normal_distribution<double> nd(0, rms / std::sqrt(2.0));
+  std::vector<int16_t> x(2 * pairs);
+  for (size_t i = 0; i < pairs; i++) x[2 * i] = int16_t(std::lround(nd(rng)) + dc_i), x[2 * i + 1] = int16_t(std::lround(nd(rng)) + dc_q);
+  return x;
+}
+struct Out {
+  std::vector<int16_t> out;
+  int active;
+  uint64_t switches;
+};
+Out run(std::vector<int16_t> a, std::vector<int16_t> b, bool locked, float reading, size_t chunk = 0) {
+  hdz::AntennaSelect sel;
+  const size_t n = a.size() / 2;
+  if (!chunk) chunk = n;
+  for (size_t at = 0; at < n; at += chunk) sel.process(&a[2 * at], &b[2 * at], std::min(chunk, n - at), locked, reading);
+  return {a, sel.active(), sel.switches()};
+}
+}  // namespace sel_test
+
+void antenna_select() {
+  using namespace sel_test;
+  const size_t B = hdz::AntennaSelect::BLOCK, n = 100 * B;
+  const auto a200 = noise(n, 200, 0, 0, 1), b400 = noise(n, 400, 0, 0, 2), zeros = std::vector<int16_t>(2 * n);
+  // 1: B louder, but the receiving antenna reads clean: nothing changes
+  Out o = run(a200, b400, true, 25);
+  assert(o.switches == 0 && o.active == 0);
+  // 2: the same with a weak reading: over to B, once
+  const Out weak = run(a200, b400, true, 15);
+  assert(weak.switches == 1 && weak.active == 1);
+  // 3: no lock
+  o = run(a200, b400, false, 0);
+  assert(o.active == 1);
+  // 4: B louder by less than the step
+  o = run(a200, noise(n, 220, 0, 0, 3), true, 15);
+  assert(o.switches == 0);
+  // 5: the receiving antenna's offset comes out
+  {
+    const size_t m = 200 * B;
+    o = run(noise(m, 200, 40, -24, 4), noise(m, 20, 0, 0, 5), true, 25);
+    double si = 0, sq = 0;
+    for (size_t i = 150 * B; i < m; i++) si += o.out[2 * i], sq += o.out[2 * i + 1];
+    assert(std::fabs(si / double(50 * B)) < 2 && std::fabs(sq / double(50 * B)) < 2);
+  }
+  // 6: B comes out 6 pairs late (as AntennaPrep), less one offset for the whole block
+  {
+    const size_t first = 99 * B;
+    const int di = b400[2 * (first - 6)] - weak.out[2 * first], dq = b400[2 * (first - 6) + 1] - weak.out[2 * first + 1];
+    assert(std::abs(di) <= 6 && std::abs(dq) <= 6);
+    for (size_t i = first; i < n; i++) assert(b400[2 * (i - 6)] - weak.out[2 * i] == di && b400[2 * (i - 6) + 1] - weak.out[2 * i + 1] == dq);
+  }
+  // 7: any chunking, the same samples
+  assert(run(a200, b400, true, 15, 777).out == weak.out);
+  // 8: a dead antenna (all zeros) is left, and never gone to
+  o = run(zeros, a200, false, 0);
+  assert(o.active == 1);
+  o = run(a200, zeros, false, 0);
+  assert(o.active == 0 && o.switches == 0);
+  // 9: an overloaded input (every other pair on both rails, I = Q = -32768) is the strongest there is: two
+  // full-scale squares in one sum must not wrap to a negative power
+  {
+    auto clip = a200;
+    for (size_t i = 0; i < n; i += 2) clip[2 * i] = clip[2 * i + 1] = int16_t(-32768);
+    o = run(clip, a200, false, 0);
+    assert(o.active == 0 && o.switches == 0);
+  }
+  // (an input stuck on a rail, with no change at all, is a dead one: its offset is all of it. It is left, as zeros are)
+  o = run(std::vector<int16_t>(2 * n, int16_t(-32768)), a200, false, 0);
+  assert(o.active == 1);
+}
+
 int main(int argc, char **argv) {
   static_assert(hdz::STREAM == 334180);
   assert(hdz::W == 960 && hdz::H == 720 && hdz::ROWS * 8 == hdz::H && hdz::UNITS * 16 == hdz::W);
@@ -347,6 +422,7 @@ int main(int argc, char **argv) {
   decode_garbage();
   resampler();
   antenna_prep();
+  antenna_select();
   ramp();
   fft();
   datalink();

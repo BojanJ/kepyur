@@ -4,7 +4,8 @@
 //   kp_live --watch 5769 [--kind analog|hdz]  watch one frequency (MHz) as that system (default analog), whether
 //                                           or not anything is there
 //   kp_live --test 1 60                     stream test: rate_sel (1 = 40 MS/s, 2 = 20 MS/s), seconds
-//   ... --antennas 2                        both of the adapter's antennas, combined (default 1)
+//   ... --antennas 2|best                   both of the adapter's antennas: combined, or the better one at a
+//                                           time (default 1: antenna A)
 //   ... --stop-after S                      end the scan after S seconds (watch what it found, else idle)
 //   ... --retune S MHZ                      after S seconds, watch MHZ instead (the same kind)
 //   ... --gain DB|auto                      fixed gain, or each system's own way (the default)
@@ -34,7 +35,8 @@ int main(int argc, char **argv) {
   Kind kind = Kind::Analog;
   const auto is_hdz = [](const std::string &v) { return v == "hdz" || v == "hdzero"; };
   std::string rec_prefix;
-  int rate = 1, antennas = 1;
+  int rate = 1;
+  Diversity diversity = Diversity::One;
   bool frames = false;
   for (int i = 1; i < argc; i++) {
     const std::string k = argv[i];
@@ -50,12 +52,15 @@ int main(int argc, char **argv) {
     else if (k == "--stop-after" && i + 1 < argc) stop_after = std::atof(argv[++i]);
     else if (k == "--retune" && i + 2 < argc) { retune_s = std::atof(argv[++i]); retune_mhz = std::atof(argv[++i]); }
     else if (k == "--frames") frames = true;
-    else if (k == "--antennas" && i + 1 < argc) antennas = std::atoi(argv[++i]);
+    else if (k == "--antennas" && i + 1 < argc) {
+      const std::string v = argv[++i];
+      diversity = v == "best" ? Diversity::Best : v == "2" ? Diversity::Combine : Diversity::One;
+    }
     else if (k == "--record" && i + 2 < argc) { rec_secs = std::atof(argv[++i]); rec_prefix = argv[++i]; }
     else if (k == "-v") set_log_debug(true);
     else {
       std::fprintf(stderr, "usage: kp_live [--scan [analog|hdz|both] [--stop-after SECONDS] | --watch MHZ [--kind analog|hdz] [--retune SECONDS MHZ] | --test RATE_SEL "
-                           "SECONDS] [--antennas 1|2] [--gain DB|auto] [--record SECONDS PREFIX] [--frames] [-v]\n");
+                           "SECONDS] [--antennas 1|2|best] [--gain DB|auto] [--record SECONDS PREFIX] [--frames] [-v]\n");
       return 2;
     }
   }
@@ -74,7 +79,7 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "open failed: %s\n", e.what());
     return 1;
   }
-  radio.set_antennas(antennas);
+  radio.set_diversity(diversity);
   radio.set_gain(gain);
   if (rec_secs > 0) radio.record(rec_secs, rec_prefix);
   if (mode == "scan") radio.scan(systems);

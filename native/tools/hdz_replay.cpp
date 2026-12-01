@@ -8,6 +8,10 @@
 //       decode a 40 MS/s recording, read and pushed in chunks of PAIRS (default 65536); prints the status and the
 //       speed (wall time of push against pairs / 40e6). --frames: RGBX frames to stdout (the text then goes to
 //       stderr); --bits: the front end alone, every frame's picture stream (STREAM bytes) to OUT
+//   hdz_replay REC.cs16 --b REC-b.cs16 [--select] ...
+//       the second antenna's recording beside it: both decoded together. --select: one at a time instead
+//       (Diversity "Best": AntennaSelect in front of the one-antenna decoder, as the radio runs it, a decision
+//       per chunk of 4096 pairs); how often it changed antenna goes to stderr
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -19,6 +23,7 @@
 #include "blocks.h"
 #include "frontend.h"
 #include "hdz.h"
+#include "select.h"
 
 namespace {
 
@@ -81,7 +86,7 @@ struct Args {
   double offset = -1.98e6, start = 0, seconds = 1e30;
   int avg = 8;
   size_t chunk = 65536;
-  bool frames = false, bench = false, osd = false;
+  bool frames = false, bench = false, osd = false, select = false;
 };
 
 void print_status(const hdz::Status &s, double speed, FILE *to) {
@@ -110,7 +115,10 @@ int replay(const Args &a) {
   if (in_b && a.start > 0 && std::fseek(in_b, long(a.start * 40e6) * 4, SEEK_SET) != 0) die("cannot seek in ", a.b);
   FILE *bits = a.bits ? std::fopen(a.bits, "wb") : nullptr;
   if (a.bits && !bits) die("cannot write ", a.bits);
-  const int ants = a.b ? 2 : 1;
+  if (a.select && !a.b) die("--select needs --b");
+  const int ants = a.b && !a.select ? 2 : 1;
+  hdz::AntennaSelect sel;
+  uint64_t on_b = 0, chunks = 0;
   hdz::FrontEnd fe(a.offset, a.avg, ants);  // --bits: the front end alone
   hdz::Decoder dec({a.offset, a.avg, ants});
   hdz::AntennaPrep prep;
@@ -149,9 +157,15 @@ int replay(const Args &a) {
         left = got = got_b;  // this last piece, then stop
         if (!got) break;
       }
-      prep.process(buf_b.data(), got);
+      if (a.select) {  // (the front end's state as the last chunk left it, as the radio's sample thread has it)
+        const hdz::Status st = bits ? fe.status() : dec.status();
+        sel.process(buf.data(), buf_b.data(), got, st.locked, st.ant_snr_db[0]);
+        on_b += uint64_t(sel.active()), chunks++;
+      } else {
+        prep.process(buf_b.data(), got);
+      }
     }
-    const int16_t *b = in_b ? buf_b.data() : nullptr;
+    const int16_t *b = in_b && !a.select ? buf_b.data() : nullptr;
     const auto t0 = std::chrono::steady_clock::now();
     if (bits) fe.push(buf.data(), got, cells_fn, b);
     else dec.push(buf.data(), got, frame_fn, b);
@@ -166,6 +180,9 @@ int replay(const Args &a) {
   if (a.frames && std::fflush(stdout) != 0) die("cannot write frames");
   print_status(bits ? fe.status() : dec.status(), wall > 0 ? double(pairs) / 40e6 / wall : 0, a.frames ? stderr : stdout);
   if (a.osd) print_osd(bits ? fe.osd() : dec.osd(), a.frames ? stderr : stdout);
+  if (a.select)
+    std::fprintf(stderr, "select: %llu switches, %.0f %% of the time on B\n", (unsigned long long)sel.switches(),
+                 100.0 * double(on_b) / double(std::max<uint64_t>(chunks, 1)));
   return 0;
 }
 
@@ -234,9 +251,10 @@ int main(int argc, char **argv) {
       else if (!std::strcmp(argv[i], "--frames")) a.frames = true;
       else if (!std::strcmp(argv[i], "--bench")) a.bench = true;
       else if (!std::strcmp(argv[i], "--osd")) a.osd = true;
+      else if (!std::strcmp(argv[i], "--select")) a.select = true, a.chunk = 4096;
       else die("unknown argument ", argv[i]);
     }
     return a.bench ? bench(a) : replay(a);
   }
-  die("usage: hdz_replay --coef-from-bits CELLS_FILE FRAME OUT_PREFIX | --from-bits CELLS_FILE [--frame N] | REC.cs16 [--b REC-b.cs16] [--offset HZ] [--start S] [--seconds S] [--avg N] [--chunk PAIRS] [--osd] [--frames | --bits OUT]");
+  die("usage: hdz_replay --coef-from-bits CELLS_FILE FRAME OUT_PREFIX | --from-bits CELLS_FILE [--frame N] | REC.cs16 [--b REC-b.cs16 [--select]] [--offset HZ] [--start S] [--seconds S] [--avg N] [--chunk PAIRS] [--osd] [--frames | --bits OUT]");
 }

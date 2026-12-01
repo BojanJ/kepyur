@@ -81,9 +81,65 @@ def goal_moving(tool):  # spec: >= 200 of 300 (antenna A alone ~120, B alone ~95
     assert f >= 200
 
 
+# ---- Diversity "Best" (hdz_replay --select: AntennaSelect in front of the one-antenna decoder) ----
+
+def switches(err):
+    m = re.search(r"select: (\d+) switches", err)
+    assert m, err
+    return int(m[1])
+
+
+def best_clean(tool):  # a clean antenna is kept when the other turns louder mid-way (a switch would damage a frame)
+    if not have("r1-g12"): return
+    import numpy as np
+    x = np.fromfile(rec("r1-g12"), np.int16)
+    with tempfile.NamedTemporaryFile(suffix=".cs16") as fa, tempfile.NamedTemporaryFile(suffix=".cs16") as fb:
+        (x >> 1).tofile(fa.name)   # A: half the amplitude throughout
+        y = x.copy()
+        y[:len(x) // 4 * 2] >>= 2  # B: a quarter for the first half, then whole (6 dB over A)
+        y.tofile(fb.name)
+        f, d, evm, _, err = run(tool, fa.name, *R1, "--select", b=fb.name)
+    print("  clean A, B louder from half-way: %d frames, %d switches" % (f, switches(err)))
+    assert f >= 118 and switches(err) == 0
+
+
+def best_dead_a(tool):  # A silent: B's picture after one switch
+    if not have("r1-g12"): return
+    with tempfile.NamedTemporaryFile(suffix=".cs16") as z:
+        z.truncate(os.path.getsize(rec("r1-g12")))
+        f, d, evm, out, err = run(tool, z.name, *R1, "--select", b=rec("r1-g12"))
+    print("  silent A: %d frames, %d switches" % (f, switches(err)))
+    assert f >= 115 and switches(err) == 1 and "nan" not in out.lower()
+
+
+def best_dead_b(tool):  # B silent: A's picture, no switch
+    if not have("r1-g12"): return
+    one = run(tool, rec("r1-g12"), *R1)
+    with tempfile.NamedTemporaryFile(suffix=".cs16") as z:
+        z.truncate(os.path.getsize(rec("r1-g12")))
+        f, d, evm, out, err = run(tool, rec("r1-g12"), *R1, "--select", b=z.name)
+    print("  silent B: %d frames (one antenna %d), %d switches" % (f, one[0], switches(err)))
+    assert f >= one[0] - 1 and switches(err) == 0 and "nan" not in out.lower()
+
+
+def best_still(tool):  # A alone 0, B alone 230 (offset out), the spike 230
+    if not have("ab-r2-bench-g30", "ab-r2-bench-g30-b"): return
+    f, d, evm, _, err = run(tool, rec("ab-r2-bench-g30"), *R2, "--start", "2", "--seconds", "4", "--select", b=rec("ab-r2-bench-g30-b"))
+    print("  still, best: %d frames of 240, %d switches, evm %.1f dB" % (f, switches(err), evm))
+    assert f >= 228 and switches(err) <= 2
+
+
+def best_moving(tool):  # A alone 122, B alone 94, the spike 145 (combined: 209)
+    if not have("ab-r2-move-g30", "ab-r2-move-g30-b"): return
+    f, d, evm, _, err = run(tool, rec("ab-r2-move-g30"), *R2, "--start", "5", "--seconds", "5", "--select", b=rec("ab-r2-move-g30-b"))
+    print("  moving, best: %d frames of 300, %d switches, evm %.1f dB" % (f, switches(err), evm))
+    assert f >= 135
+
+
 if __name__ == "__main__":
     tool = sys.argv[1]
-    for case in (same_twice, dead_b, chunks_b, short_b, goal_still, goal_moving):
+    for case in (same_twice, dead_b, chunks_b, short_b, goal_still, goal_moving,
+                 best_clean, best_dead_a, best_dead_b, best_still, best_moving):
         print(case.__name__)
         case(tool)
     print("antennas ok")

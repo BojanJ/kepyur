@@ -10,6 +10,11 @@
 // same turned by any common angle: each new pair is turned to lie nearest the one in use, so an antenna without
 // a carrier (whose phase against the other is noise) cannot turn the output.
 //
+// select: the cleaner antenna alone instead of the weighted sum, for less work: the sums are taken over
+// each block's first kStat samples only, and the output is one antenna, its DC out, turned by one fixed angle.
+// It changes over when the other is kSwitch times cleaner, at a block's end, and the angle then turns by the
+// phase between the two, so the carrier's phase runs on through the change.
+//
 // Single-threaded, like the rest of the front end.
 #pragma once
 #include <cmath>
@@ -27,7 +32,9 @@ class Combiner {
   // made the combined picture worse than either antenna's. kp_replay --b prints what a recording shows.
   static constexpr double kLeadNs = 0;
   static int skew_for(double fs) { return static_cast<int>(std::lround(kLeadNs * 1e-9 * fs)); }
-  explicit Combiner(int skew);
+  explicit Combiner(int skew, bool select = false);
+  int selected() const { return _sel; }           // select: the antenna in use (0 = A, 1 = B)
+  unsigned long switches() const { return _switches; }
   // a, b: the same n instants of each antenna; the combined stream replaces a. State carries across calls:
   // any chunking gives the same output (up to float rounding).
   void process(cf *a, const cf *b, size_t n);
@@ -43,10 +50,16 @@ class Combiner {
   // DC: the mean of this many blocks (1.6 ms at 40 MS/s, 26 lines). Over one block a flat picture area whose
   // frequency happens to sit at 0 Hz is itself a mean, and taking that out takes the carrier out.
   static constexpr int kDcBlocks = 64;
+  static constexpr float kSwitch = 1.41f;  // select: how many times cleaner the other antenna must be (1.5 dB)
+  static constexpr int kStat = BLOCK / 8;  // select: samples per block the sums are over (one run: an eighth of
+                                           // the other antenna's memory is read, not all of it)
   void block_done();
 
   int _skew;
   std::vector<cf> _bw;  // antenna B: _skew samples of history, then the chunk in hand
+  const bool _select;
+  int _sel = 0;
+  unsigned long _switches = 0;
   int _fill = 0;        // samples of the current block done
   bool _first = true, _dc_first = true;
   int _dc_blocks = 0;

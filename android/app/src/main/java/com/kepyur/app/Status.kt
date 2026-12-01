@@ -10,7 +10,8 @@ data class RadioStatus(val mode: String, val freqHz: Double, val scanStep: Int, 
                        val antSnrDb: List<Double>, val snrDb: Double?, val frameAgeMs: Long?, val pilots: List<Pilot>,
                        val dspLoad: Double, val dropped: Long, val decodeDropped: Long, val gainDb: Double,
                        val latency: Map<String, Double>, val chip: String, val usb3: Boolean,
-                       val vtxTemp: Int? = null, val vtxHot: Boolean = false)  // HDZero VTX: level 0..8, heat protect on
+                       val vtxTemp: Int? = null, val vtxHot: Boolean = false,  // HDZero VTX: level 0..8, heat protect on
+                       val antActive: Int? = null)  // Diversity "Best": the antenna receiving now (0 = A); null otherwise
 
 private fun kindOf(s: String) = if (s == "hdzero") Native.HDZERO else Native.ANALOG
 
@@ -36,5 +37,6 @@ fun parseStatus(json: String): RadioStatus {
     return RadioStatus(o.optString("mode", "idle"), o.optDouble("freq_hz", 0.0), o.optInt("scan_step"), o.optInt("scan_steps"),
         w, ant, if (o.has("snr_db")) o.optDouble("snr_db") else null, age, pilots, o.optDouble("dsp_load", 0.0),
         o.optLong("dropped"), o.optLong("decode_dropped"), o.optDouble("gain_db", 0.0), lat, o.optString("chip"),
-        o.optBoolean("usb3"), if (t and 0x80 != 0) min(t and 0xF, 8) else null, t and 0xC0 == 0xC0)
+        o.optBoolean("usb3"), if (t and 0x80 != 0) min(t and 0xF, 8) else null, t and 0xC0 == 0xC0,
+        if (o.has("ant_active")) o.optInt("ant_active") else null)
 }

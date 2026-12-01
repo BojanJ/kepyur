@@ -2,10 +2,11 @@
 // or .sigmf-data + .sigmf-meta) and print lock numbers. The bench for lock robustness.
 //
 //   kp_replay REC.cs16 [--offset HZ] [--start S] [--seconds S] [--cnr DB] [--frames] [--woven] [--comb] [-v]
-//   kp_replay REC.cs16 --b REC-b.cs16 [--only-b] [--skew N]
+//   kp_replay REC.cs16 --b REC-b.cs16 [--only-b] [--select] [--skew N]
 //       the second antenna's recording beside it (kepyur's own two-antenna recordings): both are combined
-//       (dsp/combine.h) and decoded. --only-b: antenna B alone, to compare. --skew: samples B leads A, instead
-//       of the built-in value; what the recording itself shows is printed first.
+//       (dsp/combine.h) and decoded. --only-b: antenna B alone, to compare. --select: the cleaner antenna alone
+//       instead of the two combined (Diversity: Best). --skew: samples B leads A, instead of the built-in value;
+//       what the recording itself shows is printed first.
 //   kp_replay REC.cs16 --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 720x480 -i -
 #include <chrono>
 #include <cmath>
@@ -34,7 +35,7 @@ static double json_number(const std::string &txt, const char *key) {
 int main(int argc, char **argv) {
   std::string file, file_b;
   double offset = NAN, start = 0, seconds = 0, cnr = 0, fs = 40e6, mix = 0;
-  bool frames = false, woven = false, as20 = false, comb = false, only_b = false;
+  bool frames = false, woven = false, as20 = false, comb = false, only_b = false, select = false;
   int skew = -1;
   for (int i = 1; i < argc; i++) {
     const std::string k = argv[i];
@@ -51,6 +52,7 @@ int main(int argc, char **argv) {
     else if (k == "--comb") comb = true;
     else if (k == "--b") file_b = v();
     else if (k == "--only-b") only_b = true;
+    else if (k == "--select") select = true;
     else if (k == "--skew") skew = std::atoi(v());
     else if (k == "-v") set_log_debug(true);
     else if (k[0] != '-') file = k;
@@ -218,7 +220,7 @@ int main(int argc, char **argv) {
     seek(static_cast<long>(start * fs) * 4);
     std::fprintf(stderr, "adding noise: sd %.1f per component (input power %.1f)\n", noise_sd, p);
   }
-  Combiner combiner(skew >= 0 ? skew : Combiner::skew_for(fs_dec));
+  Combiner combiner(skew >= 0 ? skew : Combiner::skew_for(fs_dec), select);
   const bool both = fb && !only_b;
   std::vector<float> dbuf;
   double t_demod = 0, t_decode = 0, t_combine = 0;
@@ -267,6 +269,7 @@ int main(int argc, char **argv) {
                done / fs, dt, done / fs / dt, offset / 1e6, (unsigned long long)s.frames, fw, fh,
                (unsigned long long)s.acquisitions, (unsigned long long)s.losses,
                s.lines ? 100.0 * s.lines_locked / s.lines : 0.0);
+  if (both && select) std::fprintf(stderr, "select: %lu switches (%.0f a second)\n", combiner.switches(), combiner.switches() / (done / fs));
   std::fprintf(stderr, "cpu per second of IQ: combine %.0f ms, demod %.0f ms, decode %.0f ms\n",
                t_combine / (done / fs) * 1e3, t_demod / (done / fs) * 1e3, t_decode / (done / fs) * 1e3);
   return 0;

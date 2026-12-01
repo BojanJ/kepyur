@@ -7,9 +7,35 @@ class SignalTest {
     private fun st(mode: String = "watch", kind: Int = Native.ANALOG, locked: Boolean = true,
                    ant: List<Double> = listOf(24.0, 18.0), snr: Double? = null, fps: Double = 59.9, lat: Double = 38.0,
                    dropped: Long = 0, usb: String = "ok", frameAge: Long? = null, step: Int = 0, steps: Int = 0,
-                   pilots: List<Pilot> = emptyList()): RadioStatus {
+                   pilots: List<Pilot> = emptyList(), active: Int? = null): RadioStatus {
         val w = if (mode == "watch") Watch(kind, 5695.0, "R2", locked, fps, 4, ant.size.coerceAtLeast(1), lat, dropped, usb) else null
-        return RadioStatus(mode, 5695e6, step, steps, w, ant, snr, frameAge, pilots, 0.4, 0, 0, 30.0, emptyMap(), "x", true)
+        return RadioStatus(mode, 5695e6, step, steps, w, ant, snr, frameAge, pilots, 0.4, 0, 0, 30.0, emptyMap(), "x", true,
+                           antActive = active)
+    }
+
+    // Diversity "Best": the status names the receiving antenna
+    @Test fun best_marks_the_receiving_row() {
+        val v = SignalTracker().update(st(active = 1), 0, false)
+        assertEquals(listOf(false, true), v.antennas.map { it.active })
+        assertEquals(listOf("24 dB", "18 dB"), v.antennas.map { it.text })      // analog: both readings are real
+    }
+
+    @Test fun hdzero_best_idle_is_an_estimate() {
+        val v = SignalTracker().update(st(kind = Native.HDZERO, ant = listOf(24.0, 17.0), active = 0), 0, false)
+        assertEquals(listOf("24 dB", "~17 dB"), v.antennas.map { it.text })
+        assertEquals(0.425f, v.antennas[1].fraction, 1e-6f)
+        assertEquals(listOf(true, false), v.antennas.map { it.active })
+    }
+
+    @Test fun hdzero_best_unlocked_rows_are_dashes() {
+        val t = SignalTracker(); t.tuned(0)
+        val v = t.update(st(kind = Native.HDZERO, locked = false, ant = listOf(0.0, 0.0), active = 0), 5000, false)
+        assertEquals(listOf("—", "—"), v.antennas.map { it.text })
+    }
+
+    @Test fun no_active_no_mark() {
+        assertTrue(SignalTracker().update(st(), 0, false).antennas.none { it.active })
+        assertTrue(SignalTracker().update(st(ant = emptyList(), snr = 24.0), 0, false).antennas.none { it.active })
     }
 
     @Test fun good_signal_no_warnings() {

@@ -133,8 +133,12 @@ class SettingsScreen(ctx: Context, private val prefs: Prefs, version: String, pr
         val cpu = { tag("More CPU", R.drawable.ic_chip) }
         rowLine(row("NTSC colour filter", cpu(), "Fewer rainbow fringes on fine detail and OSD text. NTSC cameras only. Uses more CPU.",
             toggle("NTSC colour filter", prefs.comb, "comb") { prefs.comb = it }))
-        rowLine(row("Diversity", cpu(), "Receive on both antennas (A and B) and combine them: a steadier picture through fades. Uses more CPU.",
-            toggle("Diversity", prefs.antennas2, "antennas2") { prefs.antennas2 = it }))
+        val modes = listOf("combine", "best")
+        val seg = Segmented(context, listOf("Combine", "Best"), modes.indexOf(prefs.diversity).coerceAtLeast(0), 42f) {
+            prefs.diversity = modes[it]; onChanged("diversity")
+        }
+        rowLine(row("Diversity", cpu(), "Combine adds both antennas (A and B) together: the steadiest picture through fades, more CPU. Best receives on the better one alone: less CPU.", null)
+            .apply { addView(seg, LayoutParams(d(200f), -2).apply { marginStart = d(16f) }) })
         addView(label(context, "If the readout shows dropped frames, turn these off first.", 13f, 400, K.TEXT3).apply { maxLines = 2 },
             LayoutParams(-2, -2).apply { topMargin = d(12f) })
     }

@@ -12,7 +12,10 @@ eye on your own quad, with no goggles and no receiver module.
   colour) and HDZero on R1–R8 (960 × 720, with the pilot's OSD drawn over the picture).
 - **Meta Quest 3 / 3S.** An immersive mode with the picture fixed in front of you like goggles, over black or
   your room (passthrough). Adjust the picture size and distance to taste.
-- **Two antennas.** The adapter's two antennas are combined for a cleaner picture that holds through fades.
+- **Two antennas.** The adapter's two antennas are combined for a cleaner picture that holds through fades
+  (Settings → Video → Diversity → Combine). Best is there if you want less CPU: it receives on the better
+  antenna alone. For now the change from one antenna to the other is a bit rough on HDZero: the picture can
+  glitch briefly when it switches.
 - **Built for spectating.** Your last-used channels on the start screen, a manual tune grid, signal and
   latency at a glance, warning stripes at the screen's edges when the signal fades, and the last frame kept on screen after a
   signal loss, so you can see where the drone went down.

@@ -19,7 +19,7 @@ if(ANDROID)
 endif()
 # HDZero (from kepyur-hd; its notes: dsp/hdz/README.md)
 set(HDZ_DSP_SOURCES dsp/hdz/tables.cpp dsp/hdz/blocks.cpp dsp/hdz/resample.cpp dsp/hdz/fft.cpp dsp/hdz/frontend.cpp
-  dsp/hdz/datalink.cpp dsp/hdz/hdz.cpp)
+  dsp/hdz/datalink.cpp dsp/hdz/hdz.cpp dsp/hdz/select.cpp)
 # -ffast-math lets complex multiplies inline (no NaN-checking __mulsc3) and float sums vectorise
 set_source_files_properties(${HDZ_DSP_SOURCES} PROPERTIES COMPILE_OPTIONS "-O3;-ffast-math")
 add_library(hdz_dsp STATIC ${HDZ_DSP_SOURCES})

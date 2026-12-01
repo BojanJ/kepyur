@@ -749,6 +749,48 @@ carrier taken out in the resampler's mixer instead of before the FFT (about 12 %
 front end's carrier fed back to the resampler threads), a small ring while locked (the 4 MB ring per antenna is
 always cold; 5–9 %).
 
+## Best antenna (2026-12-01)
+
+Diversity "Best": one antenna at a time through the one-antenna decoder, for about what one antenna costs
+(this PC, `ab-r2-move-g30` 5–10 s, resample + sync + FFT + equalize: 1.05 s for one antenna, 1.99 s for two;
+the selector's own sums are over an eighth of the samples, about 9 ms per second of signal).
+`AntennaSelect` (select.h) sits in front of the one resampler, in the radio's sample thread and in
+`hdz_replay REC.cs16 --b REC-b.cs16 --select`:
+
+- Every 4096 pairs (0.1 ms): each antenna's power with its own offset out, smoothed over 0.8 ms.
+- **It changes antenna only while the front end is unlocked or reads the antenna in use under 20 dB, and the other
+  has 1.5 dB more power.** No minimum time on an antenna.
+- The antenna in use goes on with its own offset removed (B's is ~21 LSB, A's 2.4: one shared estimate is wrong
+  for milliseconds after a change). B's 6-sample delay runs whether B is in use or not, so a symbol sits at the
+  same samples on both.
+
+**Why the 20 dB line: a change of antenna damages the frame it falls in.** The equalizer's channel is an average
+over 32 symbols around the symbol in hand, and the pilots' phase reference is the old antenna's until 8 symbols
+have disagreed with it. Forced changes on a clean recording (`r1-g12`, 26 dB) between it and a copy of it with an
+echo (another channel, as clean): every frame with a change in it had 8 to 15 % of its cells wrong on average, up
+to 90 %; frames without one were untouched. A clean antenna is therefore never left (the reading of `r1-g12` is
+25 to 29 dB), a weak one is left freely: there the damage costs less than staying.
+
+Tried on the moving take and worse: a new pilot reference at the change (`have_ref_ = false`: 136 frames, and
+far more damage on the clean test, the equalizer's window then mixes two phase conventions); changes only where a
+frame ends (98 to 132); waiting for the antenna in use to fail and holding the new one 30 to 300 ms (101 to 121,
+no better than antenna A: the fades there are as short as a frame).
+
+Frames decoded, `--offset 0` (ctest `antennas` holds the last column):
+
+| | antenna A | antenna B (offset out) | best possible choice per frame | **best** | both combined |
+|---|---|---|---|---|---|
+| `ab-r2-bench-g30`, `--start 2 --seconds 4` (240) | 0 | 230 | 230 | **228**, 1 change | 238 |
+| `ab-r2-move-g30`, `--start 5 --seconds 5` (300) | 122 | 94 | 161 | **149**, 127 changes | 209 |
+| `r1-g12` as A at half amplitude, as B louder from half-way (119) | 119 | | | **119**, no change | |
+| `r1-g12` with a silent A / a silent B (119) | | | | **119**, 1 change / no change | |
+
+60 frames of the moving take decode only combined, by neither antenna alone: its fades are holes in parts of the
+band, which only the carrier-by-carrier weights fill. Best is one antenna that changes over when it is weak, not
+a cheaper Combine. Power is also a poor judge there: in the frames only A decodes, A was the stronger antenna in
+47 of 67. Not done: a change the equalizer is told of (its window restarted at the change), which would let it
+switch freely without the damage. Known limit: an antenna that reads above 20 dB and still decodes badly is kept.
+
 ## How the front end works
 
 - `Resampler`: mix the carrier to 0 Hz (an oscillator table, rebuilt from the exact phase every 4096 inputs),

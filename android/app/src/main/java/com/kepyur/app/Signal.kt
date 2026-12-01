@@ -16,7 +16,8 @@ const val TUNING_MS = 2000L
 const val VTX_HOT_LEVEL = 7       // of 8: about 63 °C on most VTXs, 86 °C on the Freestyle V2 (hdzero-vtx)
 
 enum class Tone { NONE, TEXT, MUTED, ACCENT, CAUTION, CRITICAL }   // edges: worst wins by this order
-data class AntennaRow(val letter: String, val text: String, val fraction: Float, val tone: Tone)
+data class AntennaRow(val letter: String, val text: String, val fraction: Float, val tone: Tone,
+                      val active: Boolean = false)  // Diversity "Best": this antenna is the one receiving
 data class Pill(val title: String, val detail: String, val tone: Tone)
 data class VideoState(val channel: String, val antennas: List<AntennaRow>, val fps: String, val fpsTone: Tone,
                       val lat: String, val latTone: Tone, val left: Tone, val right: Tone, val pulse: Boolean,
@@ -52,15 +53,17 @@ class SignalTracker {
         val weak = if (w?.kind == Native.HDZERO) WEAK_DB_HDZERO else WEAK_DB_ANALOG
         val antennas = s.antSnrDb.ifEmpty { listOfNotNull(s.snrDb) }.mapIndexed { i, db ->
             val letter = ('A' + i).toString()
+            // HDZero in Best reads the receiving antenna alone: the other's figure is an estimate from the levels
+            val est = if (w?.kind == Native.HDZERO && s.antActive != null && s.antActive != i) "~" else ""
             when {
                 lost || unplugged -> AntennaRow(letter, "lost", 0f, Tone.CRITICAL)
                 !locked && !searching -> AntennaRow(letter, "—", 0f, Tone.MUTED)
                 db.isNaN() -> AntennaRow(letter, "—", 0f, Tone.CAUTION)  // a dead antenna on a live link is a warning
                 // HDZero's front end reports 0 while unlocked: no reading
                 w?.kind == Native.HDZERO && !locked && db <= 0 -> AntennaRow(letter, "—", 0f, Tone.CAUTION)
-                else -> AntennaRow(letter, "%.0f dB".format(Locale.US, db), (db / BAR_FULL_DB).toFloat().coerceIn(0f, 1f),
+                else -> AntennaRow(letter, est + "%.0f dB".format(Locale.US, db), (db / BAR_FULL_DB).toFloat().coerceIn(0f, 1f),
                                    if (searching || db < weak) Tone.CAUTION else Tone.TEXT)
-            }
+            }.copy(active = s.antActive == i)
         }
 
         var left = Tone.NONE; var right = Tone.NONE

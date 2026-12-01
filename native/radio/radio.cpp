@@ -308,9 +308,9 @@ void Radio::set_comb(bool on) {
   _comb = on;
 }
 
-void Radio::set_antennas(int n) {
+void Radio::set_diversity(Diversity d) {
   std::lock_guard<std::mutex> l(_m);
-  _ants_req = n == 2 ? 2 : 1;
+  _div_req = d;
 }
 
 void Radio::record(double seconds, const std::string &prefix) {
@@ -409,6 +409,7 @@ void Radio::dsp_loop() {
 #endif
       _live = -1;
       _ants = 1;
+      _ant_active = -1;
       _gen_seen = ~0u;
       _agc = GainControl(kGainStart, _gain_max);
       if (mode == Mode::Watch) {
@@ -656,6 +657,7 @@ std::string Radio::status_json() {
     << ",\"gain_auto\":" << (_gain_db >= kGainAuto ? "true" : "false")
     << ",\"watch_msps\":" << (_mode == Mode::Watch ? wsdr::Receiver::rate_of(_req_rate) / 1e6 : 0)
     << ",\"fallback\":" << (_fallback ? "true" : "false");
+  if (const int act = _ant_active; _mode == Mode::Watch && act >= 0) o << ",\"ant_active\":" << act;
   if (_mode == Mode::Scan) o << ",\"scan_step\":" << _step << ",\"scan_steps\":" << _plan.size();
   if (_mode == Mode::Watch) {
     // the same keys for both systems

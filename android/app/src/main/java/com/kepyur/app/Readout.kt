@@ -3,6 +3,7 @@ package com.kepyur.app
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
 import android.view.View
 
@@ -38,6 +39,7 @@ class Readout(ctx: Context) : View(ctx) {
     private val head = Paint(text).apply { textSize = 13 * d; letterSpacing = -0.02f }
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
     private val r = RectF()
+    private val tri = Path()
 
     fun show(v: VideoState, p: Placement) {
         if (v == this.v && p == this.p) return
@@ -72,6 +74,12 @@ class Readout(ctx: Context) : View(ctx) {
         r.set(x, cy - 2 * d, x + w * a.fraction.coerceIn(0f, 1f), cy + 2 * d); canvas.drawRoundRect(r, 2 * d, 2 * d, fill)
     }
 
+    /** Diversity "Best": the antenna that is receiving, a small arrow between its letter and its bar. */
+    private fun mark(c: Canvas, x: Float, cy: Float) {
+        tri.rewind(); tri.moveTo(x, cy - 3 * d); tri.lineTo(x + 4 * d, cy); tri.lineTo(x, cy + 3 * d); tri.close()
+        fill.color = K.ACCENT; c.drawPath(tri, fill)
+    }
+
     override fun onDraw(c: Canvas) {
         val s = v ?: return
         if (stack) {
@@ -81,6 +89,7 @@ class Readout(ctx: Context) : View(ctx) {
             for (a in s.antennas) {
                 text.color = if (a.tone == Tone.TEXT || a.tone == Tone.NONE) K.TEXT2 else toneColor(a.tone)
                 c.drawText(a.letter, 0f, y, text)
+                if (a.active) mark(c, text.measureText(a.letter) + 1 * d, y - 4.5f * d)
                 bar(c, 16 * d, y - 4.5f * d, 128 * d - 16 * d - 46 * d, a)
                 text.color = toneColor(a.tone); text.textAlign = Paint.Align.RIGHT
                 c.drawText(a.text, 128 * d, y, text); text.textAlign = Paint.Align.LEFT
@@ -98,6 +107,7 @@ class Readout(ctx: Context) : View(ctx) {
                 x += 18 * d
                 text.color = if (a.tone == Tone.TEXT || a.tone == Tone.NONE) K.TEXT2 else toneColor(a.tone)
                 c.drawText(a.letter, x, y, text); x += text.measureText(a.letter) + 6 * d
+                if (a.active) mark(c, x - 5 * d, y - 4.5f * d)
                 bar(c, x, y - 4.5f * d, 32 * d, a); x += 38 * d
                 text.color = toneColor(a.tone); c.drawText(a.text, x, y, text); x += text.measureText(a.text)
             }

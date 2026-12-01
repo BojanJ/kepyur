@@ -135,6 +135,13 @@ def hdzero(sim):
               'two antennas: signal %s dB' % st.get('ant_snr_db'), st)
         check(size[0] == size[1] == 4 * meta.get('samples', 0) > 0 and meta.get('antennas') == 2,
               'recorded both antennas: %s bytes, json %s' % (size, meta), st)
+        # Diversity "Best": antenna B alone decodes this take, A nothing: B is taken and its resampler thread idles
+        st, _, _ = run(sim, two + '.cs16', ['--watch', '5695', '--kind', 'hdz', '--antennas', 'best'], 8, KP_SIM_CENTRE='5695e6')
+        v = st['video']
+        check(st.get('antennas') == 2 and st.get('ant_active') == 1 and v['frames'] >= 300 and st.get('fe_dropped') == 0,
+              'best on R2: %d frames in 8 s, receiving %s' % (v['frames'], st.get('ant_active')), st)
+        check(len(st.get('ant_snr_db', [])) == 2 and st['ant_snr_db'][1] > st['ant_snr_db'][0] and st.get('resample_b') == 0,
+              'best: signal %s dB, B the stronger, B\'s resampler idle' % st.get('ant_snr_db'), st)
         st, _, _ = run(sim, two + '.cs16', ['--watch', '5695', '--kind', 'hdz', '--antennas', '1'], 8, KP_SIM_CENTRE='5695e6')
         check(st.get('antennas') == 1 and st['video']['frames'] < 60,
               'the same with one antenna: %d frames' % st['video']['frames'], st)
@@ -146,6 +153,9 @@ def hdzero(sim):
     v = st['video']
     check(st.get('antennas') == 1 and v['locked'] and v['fps'] >= 50,
           'two antennas asked of an adapter with one path: antennas %s, locked, %.0f fps' % (st.get('antennas'), v['fps']), st)
+    st, _, _ = run(sim, 'r1-g12.cs16', ['--watch', '5658', '--kind', 'hdz', '--antennas', 'best'], 6)
+    check(st.get('antennas') == 1 and 'ant_active' not in st and st['video']['locked'],
+          'best asked of an adapter with one path: one antenna, locked', st)
 
 
 def analog(sim):
@@ -170,6 +180,11 @@ def analog(sim):
     st, _, _ = run(sim, '', ['--watch', '%.1f' % p[0]['mhz'], '--kind', 'analog', '--antennas', '2'], 6, **env)
     check(st['antennas'] == 2 and st['video']['locked'] and len(st.get('ant_snr_db', [])) == 2,
           'two antennas: locked, per-antenna SNR %s' % st.get('ant_snr_db'), st)
+    check('ant_active' not in st, 'combined: no receiving antenna in the status', st)
+    # Diversity "Best": the cleaner antenna alone, and the status says which
+    st, _, _ = run(sim, '', ['--watch', '%.1f' % p[0]['mhz'], '--kind', 'analog', '--antennas', 'best'], 6, **env)
+    check(st['antennas'] == 2 and st['video']['locked'] and len(st.get('ant_snr_db', [])) == 2 and st.get('ant_active') in (0, 1),
+          'best: locked, per-antenna SNR %s, receiving %s' % (st.get('ant_snr_db'), st.get('ant_active')), st)
     # a retune to nothing (5880 MHz: noise): its first status (~0.5 s in) is not the last channel's lock
     st, _, _ = run(sim, '', ['--watch', '%.1f' % p[0]['mhz'], '--kind', 'analog', '--retune', '4.45', '5880'], 7, **env)
     before = [s for s in LINES if s.get('watch', {}).get('mhz') != 5880]

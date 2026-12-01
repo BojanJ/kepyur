@@ -230,8 +230,8 @@ JNIEXPORT void JNICALL Java_com_kepyur_app_Native_setComb(JNIEnv *, jclass, jboo
   if (g_radio) g_radio->set_comb(on);
 }
 
-JNIEXPORT void JNICALL Java_com_kepyur_app_Native_setAntennas(JNIEnv *, jclass, jint n) {
-  if (g_radio) g_radio->set_antennas(n);
+JNIEXPORT void JNICALL Java_com_kepyur_app_Native_setDiversity(JNIEnv *, jclass, jint mode) {  // Native.DIV_*
+  if (g_radio) g_radio->set_diversity(mode == 2 ? kp::Diversity::Best : mode == 1 ? kp::Diversity::Combine : kp::Diversity::One);
 }
 
 JNIEXPORT void JNICALL Java_com_kepyur_app_Native_setPin(JNIEnv *, jclass, jint mode) {

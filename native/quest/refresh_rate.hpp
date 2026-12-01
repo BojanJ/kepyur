@@ -23,4 +23,28 @@ inline float refresh_for(const std::vector<float>& offered, int fps) {
     return multiple > 0 ? multiple : top;
 }
 
+// A change of rate waits until the same new rate has been wanted for hold_s. The video's measured rate dips
+// for a second or two when the signal does (48, 18, 25 a second: 96, 90, 100 Hz wanted, then 120 again), and
+// each change of refresh is a hitch of its own: 14 in ten minutes of one flight (2026-12-01).
+struct RefreshHold {
+    float asked = 0, pending = 0;
+    double since = 0;
+    // The rate to ask for now, once, or 0: nothing to ask. `now` in seconds.
+    float next(float want, double now, double hold_s = 3) {
+        if (want <= 0 || want == asked) {
+            pending = 0;
+            return 0;
+        }
+        if (asked == 0) return asked = want;   // the first: there is nothing to hold
+        if (want != pending) {
+            pending = want;
+            since = now;
+            return 0;
+        }
+        if (now - since < hold_s) return 0;
+        pending = 0;
+        return asked = want;
+    }
+};
+
 }  // namespace quest

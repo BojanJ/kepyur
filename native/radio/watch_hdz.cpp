@@ -158,20 +158,26 @@ void Radio::watch_hdz(Bank &b) {
     _rs = std::make_unique<hdz::Resampler>(b.shift_hz);
     _rs_shift = b.shift_hz;
     _watch_id++;
-    bool two, asked;
+    bool two, best, asked;
     {
       std::lock_guard<std::mutex> l(_m);
-      asked = _ants_req == 2;
-      two = asked && _paths >= 2;
+      asked = _div_req != Diversity::One;
+      two = _div_req == Diversity::Combine && _paths >= 2;
+      best = _div_req == Diversity::Best && _paths >= 2;
     }
-    if (asked && !two) KP_LOGW("radio: one antenna (the adapter has one path)");
+    if (asked && !two && !best) KP_LOGW("radio: one antenna (the adapter has one path)");
     if (two) _rs->remove_dc();  // the offset of both antennas is taken out (resample.h); B's side: resample_b_loop
+    // (Best: the selector takes each antenna's own offset out before the one resampler)
     _two = two;
-    _ants = two ? 2 : 1;
+    _best = best;
+    _sel = hdz::AntennaSelect();
+    _fe_locked = false, _fe_reading = 0;
+    _ants = two || best ? 2 : 1;
+    _ant_active = best ? 0 : -1;
     _lv_power = _lv_power_b = 0;
     _lv_banks = 0;
     KP_LOGI("radio: watching, carrier at %+.3f MHz of the centre %.1f MHz, %s", b.shift_hz / 1e6, b.centre_hz / 1e6,
-            two ? "two antennas" : "one antenna");
+            two ? "two antennas, combined" : best ? "two antennas, the better one at a time" : "one antenna");
   } else if (b.gen != _gen_seen) {
     // same settings: keep the front end; it re-locks onto the restarted stream within a frame
     std::string why;
@@ -181,16 +187,20 @@ void Radio::watch_hdz(Bank &b) {
     _faults.add(now_ms());
   }
   _gen_seen = b.gen;
-  if (_two) unpack16b(b.data, _hiq, _hiq_b);
+  if (_two || _best) unpack16b(b.data, _hiq, _hiq_b);
   else unpack16(b.data, _hiq);
   // Debug recording: the watched IQ as .cs16 (int16 I, Q = LA value x 16), whole banks, each antenna as it came
   // (hdz_replay REC.cs16 --b REC-b.cs16 lines B up itself).
-  if (const size_t ns = record_begin(b, _hiq.size() / 2, _two)) {
+  if (const size_t ns = record_begin(b, _hiq.size() / 2, _two || _best)) {
     std::fwrite(_hiq.data(), 4, ns, _rec);
     if (_rec_b) std::fwrite(_hiq_b.data(), 4, ns, _rec_b);
     record_wrote(ns);
   }
   gain_bank();
+  if (_best) {  // one antenna from here on: the one in use, as the front end reads it now (select.h)
+    _sel.process(_hiq.data(), _hiq_b.data(), _hiq.size() / 2, _fe_locked, _fe_reading);
+    _ant_active = _sel.active();
+  }
   std::vector<std::complex<float>> y;
   {
     std::lock_guard<std::mutex> l(_fqm);
@@ -291,7 +301,7 @@ void Radio::gain_bank() {
     const double a = _hiq[i] / 16.0, q = _hiq[i + 1] / 16.0;
     _lv_power += a * a + q * q;
   }
-  if (_two)
+  if (_two || _best)
     for (size_t i = 0; i + 1 < _hiq_b.size(); i += 32) {
       const double a = _hiq_b[i] / 16.0, q = _hiq_b[i + 1] / 16.0;
       _lv_power_b += a * a + q * q;
@@ -351,6 +361,7 @@ void Radio::frontend_loop() {
     }
     if (!have && fe) {  // 200 ms without samples: not watching (or the stream stalled): drop the old status
       fe.reset();
+      _fe_locked = false, _fe_reading = 0;
       std::lock_guard<std::mutex> l(_m);
       _vstat = {};
     }
@@ -383,6 +394,10 @@ void Radio::frontend_loop() {
       }
       syms.clear();
       fe->push_sync(blk.y.data(), blk.y.size(), syms, blk.y_b.empty() ? nullptr : blk.y_b.data());
+      {  // for Best's selector on the DSP thread: is the antenna in use weak?
+        const hdz::Status st = fe->status();
+        _fe_locked = st.locked, _fe_reading = st.ant_snr_db[0];
+      }
       busy += std::chrono::duration<double>(Clock::now() - ta).count();
       {
         std::lock_guard<std::mutex> l(_eqm);
@@ -647,17 +662,18 @@ uint32_t Radio::osd(hdz::Osd &out) {
 }
 
 void Radio::log_status_hdz() {
-  KP_LOGI("status: watch %.1f MHz, antennas %d, cpu resample %.0f%% resample b %.0f%% front end %.0f%% equalize %.0f%% decode %.0f%%, dropped "
-          "usb %llu front end %llu equalize %llu decode %llu, restarts %llu, reopens %llu, re-pins %llu, %s carrier %.0f Hz "
+  KP_LOGI("status: watch %.1f MHz, antennas %d%s, cpu resample %.0f%% resample b %.0f%% front end %.0f%% equalize %.0f%% decode %.0f%%, dropped "
+          "usb %llu front end %llu equalize %llu decode %llu, restarts %llu, reopens %llu, gain retries %u, re-pins %llu, %s carrier %.0f Hz "
           "clock %.1f ppm evm %.1f dB, frames %llu dropped %llu, fps %.0f, gain %.0f dB level %.0f (a %.0f b %.0f), cpu time: "
           "resample %.0f%% b %.0f%% front end %.0f%% equalize %.0f%% decode %.0f%%, usb gaps 2/5/8 ms: %llu/%llu/%llu, "
           "latency usb queue %.1f resample %.1f front end %.1f equalize %.1f decode queue %.1f decode %.1f frame %.1f "
           "display %.1f = %.1f ms",
-          _watch_hz / 1e6, _ants.load(), _load * 100, _load_b * 100, _fload * 100, _eload * 100, _hdload * 100,
+          _watch_hz / 1e6, _ants.load(), _ant_active < 0 ? "" : _ant_active ? " (best, receiving B)" : " (best, receiving A)",
+          _load * 100, _load_b * 100, _fload * 100, _eload * 100, _hdload * 100,
           (unsigned long long)_dropped.load(), (unsigned long long)_fdropped.load(),
           (unsigned long long)_edropped.load(), (unsigned long long)_ddropped.load(),
           (unsigned long long)(_rx ? _rx->status().restarts : 0), (unsigned long long)_reopens.load(),
-          (unsigned long long)_repins.load(),
+          _rx ? _rx->status().gain_retries : 0u, (unsigned long long)_repins.load(),
           _vstat.locked ? "locked" : "searching", _vstat.carrier_hz, _vstat.clock_ppm, _vstat.evm_db,
           (unsigned long long)_vstat.frames, (unsigned long long)_vstat.dropped, _hfps, _gain_now, _level_rms, _level_a, _level_b,
           _cpu * 100, _cpu_b * 100, _fcpu * 100, _ecpu * 100, _hdcpu * 100, (unsigned long long)_usb_gaps[0].load(),
@@ -690,7 +706,13 @@ void Radio::status_hdz(std::ostream &o) {
     o << ",\"latency\":{\"usb_q\":" << _hlat[0] << ",\"resample\":" << _hlat[1] << ",\"front_end\":" << _hlat[2]
       << ",\"equalize\":" << _hlat[3] << ",\"decode_q\":" << _hlat[4] << ",\"decode\":" << _hlat[5]
       << ",\"frame\":" << _hlat[6] << ",\"display\":" << _display_ms.load() << ",\"total\":" << now_hdz().latency_ms << "}";
-  if (_mode == Mode::Watch && _vstat.ants > 0) {
+  if (const int act = _ant_active; _mode == Mode::Watch && _vstat.ants > 0 && act >= 0) {
+    // Best: the front end reads the antenna in use alone. The idle one's figure is an estimate: that reading
+    // moved by the two levels' ratio (what the selector compares). None without a reading or a level (no nan).
+    const double r = _vstat.ant_snr_db[0], lv[2] = {_level_a, _level_b};
+    const double idle = r > 0 && lv[0] > 0 && lv[1] > 0 ? r + 20 * std::log10(lv[!act] / lv[act]) : 0;
+    o << ",\"ant_snr_db\":[" << (act ? idle : r) << "," << (act ? r : idle) << "]";
+  } else if (_mode == Mode::Watch && _vstat.ants > 0) {
     o << ",\"ant_snr_db\":[" << _vstat.ant_snr_db[0];
     if (_vstat.ants == 2) o << "," << _vstat.ant_snr_db[1];
     o << "]";

@@ -2,15 +2,23 @@ package com.kepyur.app
 
 import android.content.Context
 
+/** Diversity as stored (anything unknown: combine), or before it was ever stored what v0.0.1's switch
+ *  ("antennas2") meant: on = combine, off (then antenna A alone) = best. */
+fun diversityFrom(stored: String?, antennas2: Boolean?): String = when {
+    stored == "best" || (stored == null && antennas2 == false) -> "best"
+    else -> "combine"
+}
+
 class Prefs(ctx: Context) {
     private val p = ctx.getSharedPreferences("settings", Context.MODE_PRIVATE)
 
     var comb: Boolean
         get() = p.getBoolean("comb", false)
         set(v) = p.edit().putBoolean("comb", v).apply()
-    var antennas2: Boolean
-        get() = p.getBoolean("antennas2", true)
-        set(v) = p.edit().putBoolean("antennas2", v).apply()
+    /** "combine" | "best": what a watch does with the adapter's two antennas */
+    var diversity: String
+        get() = diversityFrom(p.getString("diversity", null), if (p.contains("antennas2")) p.getBoolean("antennas2", true) else null)
+        set(v) = p.edit().putString("diversity", v).apply()
     var readout: Boolean
         get() = p.getBoolean("readout", true)
         set(v) = p.edit().putBoolean("readout", v).apply()

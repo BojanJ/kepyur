@@ -102,7 +102,7 @@ open class MainActivity : Activity() {
         mode = intent?.getStringExtra("mode") ?: "normal"
         Native.init(getExternalFilesDir(null)!!.absolutePath + "/kepyur.log")
         Native.setComb(prefs.comb)  // the native Radio lives for the whole process
-        Native.setAntennas(if (prefs.antennas2) 2 else 1)
+        Native.setDiversity(diversityMode())
         Native.log("start, mode=$mode, ${Build.MANUFACTURER} ${Build.MODEL} Android ${Build.VERSION.RELEASE}")
         buildUi()
         val f = IntentFilter().apply {
@@ -129,7 +129,7 @@ open class MainActivity : Activity() {
         debugExtras(intent)
     }
 
-    /** adb shell am start -n com.kepyur.app/.MainActivity --ei watchrate 1|2 --ef gain 30 --ez comb true --ei antennas 1|2 --ef record 3
+    /** adb shell am start -n com.kepyur.app/.MainActivity --ei watchrate 1|2 --ef gain 30 --ez comb true --ei antennas 1|2 --es diversity combine|best --ef record 3
      *  --es scan analog|hdz|both          scan for those systems
      *  --ef watch 5769 --es kind analog|hdz   tune there and decode it as that system (default analog), found or not
      *  --ei pin 1|0|-1                    HDZero: Native.setPin
@@ -161,10 +161,14 @@ open class MainActivity : Activity() {
             Native.log("debug: comb ${if (on) "on" else "off"}")
             if (watchingHz > 0 && state == AppState.RUNNING && !i.hasExtra("watchrate")) watch(watchingHz, watchingKind)
         }
-        if (i.hasExtra("antennas")) {
-            val n = i.getIntExtra("antennas", 1)
-            Native.setAntennas(n)
-            Native.log("debug: antennas $n")
+        if (i.hasExtra("antennas") || i.hasExtra("diversity")) {  // (neither is stored: the setting is back at the next start)
+            val mode = when {
+                i.getStringExtra("diversity") == "best" -> Native.DIV_BEST
+                i.getStringExtra("diversity") == "combine" || i.getIntExtra("antennas", 1) == 2 -> Native.DIV_COMBINE
+                else -> Native.DIV_ONE
+            }
+            Native.setDiversity(mode)
+            Native.log("debug: diversity $mode")
             if (watchingHz > 0 && state == AppState.RUNNING && !i.hasExtra("watchrate")) watch(watchingHz, watchingKind)
         }
         if (i.hasExtra("watchrate")) {
@@ -592,14 +596,16 @@ open class MainActivity : Activity() {
         return SettingsScreen(ctx, prefs, version, adapter, { settingChanged(it) }, { startUsbTest() }, { settingsBack() }, quest)
     }
 
+    private fun diversityMode() = if (prefs.diversity == "best") Native.DIV_BEST else Native.DIV_COMBINE
+
     internal open fun settingChanged(key: String) {
         when (key) {
             "comb" -> { Native.setComb(prefs.comb); Native.log("settings: comb ${prefs.comb}") }
-            "antennas2" -> { Native.setAntennas(if (prefs.antennas2) 2 else 1); Native.log("settings: antennas2 ${prefs.antennas2}") }
+            "diversity" -> { Native.setDiversity(diversityMode()); Native.log("settings: diversity ${prefs.diversity}") }
         }
         // the decoder is rebuilt by a new watch; the readout follows prefs on the next poll
         // (watchingHz outlives the watch: only a watch in the last status is rebuilt)
-        if ((key == "comb" || key == "antennas2") && lastRs?.watch != null && state == AppState.RUNNING) watch(watchingHz, watchingKind)
+        if ((key == "comb" || key == "diversity") && lastRs?.watch != null && state == AppState.RUNNING) watch(watchingHz, watchingKind)
     }
 
     /** Settings' Back. */

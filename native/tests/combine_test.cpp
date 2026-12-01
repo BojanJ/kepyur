@@ -48,12 +48,28 @@ double cnr_db(const std::vector<cf> &y, const std::vector<cf> &s) {
 struct Case {
   double snr_a_db, snr_b_db;  // each antenna's carrier over its noise; < -100: no carrier
   double phase_b;             // B's carrier against A's, rad
+  bool dead_a = false;        // antenna A gives zeros (a dead input: no carrier, no noise, no DC)
 };
+
+// The largest turn of the carrier's phase in y from one block to the next, rad (the angle of sum(y conj(s)) per
+// block of kBlock, from the first block on).
+double phase_step(const std::vector<cf> &y, const std::vector<cf> &s) {
+  double worst = 0;
+  std::complex<double> prev = 0;
+  for (int k = 0; k + 1 <= kN / kBlock; k++) {
+    std::complex<double> g = 0;
+    for (int i = k * kBlock; i < (k + 1) * kBlock; i++) g += std::complex<double>(y[i]) * std::conj(std::complex<double>(s[i]));
+    if (k) worst = std::max(worst, std::abs(std::arg(g * std::conj(prev))));
+    prev = g;
+  }
+  return worst;
+}
 
 // Each antenna: its carrier at kAmp x gain (B's kSkew samples early and turned), unit-power-scaled noise, DC.
 // Returns the combined stream's CNR; out_a / out_b: each antenna's alone, measured the same way.
+// select: the combiner's select mode; switches: how often it changed antenna.
 double run(const Case &c, const std::vector<cf> &s, int chunk, double *alone_a, double *alone_b, std::vector<cf> *out,
-           double *est = nullptr) {
+           double *est = nullptr, bool select = false, unsigned long *switches = nullptr) {
   std::mt19937 rng(2);
   const float sd = kAmp / std::sqrt(2.f);  // noise of the carrier's own power: gain = 10^(snr / 20)
   std::normal_distribution<float> nd(0, sd);
@@ -63,6 +79,7 @@ double run(const Case &c, const std::vector<cf> &s, int chunk, double *alone_a, 
   std::vector<cf> a(kN), b(kN), ref(s.begin(), s.begin() + kN);
   for (int i = 0; i < kN; i++) {
     a[i] = ga * s[i] + cf(nd(rng), nd(rng)) + cf(2.4f, -1.f);
+    if (c.dead_a) a[i] = 0;
     b[i] = gb * turn * s[i + kSkew] + cf(nd(rng), nd(rng)) + cf(21, 14);
   }
   if (alone_a) *alone_a = cnr_db(a, ref);
@@ -71,8 +88,9 @@ double run(const Case &c, const std::vector<cf> &s, int chunk, double *alone_a, 
     for (int i = kSkew; i < kN; i++) bd[i] = b[i - kSkew];
     *alone_b = cnr_db(bd, ref);
   }
-  Combiner comb(kSkew);
+  Combiner comb(kSkew, select);
   for (int i = 0; i < kN; i += chunk) comb.process(a.data() + i, b.data() + i, std::min(chunk, kN - i));
+  if (switches) *switches = comb.switches();
   const double both = cnr_db(a, ref);
   if (est) est[0] = comb.snr_db(0), est[1] = comb.snr_db(1);  // (over the whole run)
   if (out) *out = a;
@@ -116,5 +134,27 @@ int main() {
   double worst = 0;
   for (int i = 0; i < kN; i++) worst = std::max<double>(worst, std::abs(y1[i] - y2[i]));
   check(worst < 0.05, "chunks of 8192 against 777: largest difference", worst, 0.05);
+
+  // select: the cleaner antenna alone
+  y = run({6, -200, 0}, s, 8192, &a, &b, nullptr, nullptr, true);
+  check(y >= a - 0.5, "select, B only noise: dB against A", y - a, -0.5);
+  y = run({-200, 6, 0}, s, 8192, &a, &b, nullptr, nullptr, true);
+  check(y >= b - 0.5, "select, A only noise: dB against B", y - b, -0.5);
+  y = run({0, 10, -1.3}, s, 8192, &a, &b, nullptr, nullptr, true);
+  check(y >= b - 0.2, "select, A 0 dB, B 10 dB: dB against B", y - b, -0.2);
+  // A dead (all zeros): B must be taken
+  y = run({-200, 10, 0, true}, s, 8192, nullptr, &b, nullptr, nullptr, true);
+  check(y >= b - 0.5, "select, A dead: dB against B", y - b, -0.5);
+  // one switch (A 5 dB -> B 15 dB), and the carrier's phase runs through it (without the turn: 2.1 rad)
+  unsigned long sw = 0;
+  std::vector<cf> ys;
+  run({5, 15, 2.1}, s, 8192, nullptr, nullptr, &ys, nullptr, true, &sw);
+  check(sw == 1, "select, 5 and 15 dB: switches", sw, 1);
+  check(phase_step(ys, s) < 0.3, "select: largest phase step between blocks, rad", phase_step(ys, s), 0.3);
+  run({6, 3, 1.0}, s, 8192, nullptr, nullptr, &y1, nullptr, true);
+  run({6, 3, 1.0}, s, 777, nullptr, nullptr, &y2, nullptr, true);
+  worst = 0;
+  for (int i = 0; i < kN; i++) worst = std::max<double>(worst, std::abs(y1[i] - y2[i]));
+  check(worst < 0.05, "select, chunks of 8192 against 777: largest difference", worst, 0.05);
   return g_fail ? 1 : 0;
 }

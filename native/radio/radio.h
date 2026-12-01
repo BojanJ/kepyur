@@ -36,6 +36,7 @@
 #if KP_HDZ
 #include "hdz.h"
 #include "resample.h"
+#include "select.h"
 #endif
 
 namespace wsdr {
@@ -43,6 +44,8 @@ class Receiver;
 }
 
 namespace kp {
+
+enum class Diversity { One, Combine, Best };
 
 class Radio {
 public:
@@ -83,10 +86,13 @@ public:
   // Analog: NTSC chroma comb (DecoderOpts::comb), taken at the next watch(): fewer rainbows on fine detail and
   // OSD text, ~60 % more decode CPU. Off by default.
   void set_comb(bool on);
-  // 1 (the default): antenna A. 2: both of the adapter's antennas combined (analog: added in phase,
-  // dsp/combine.h; HDZero: carrier by carrier), through fades one antenna does not ride out, for more CPU. An
-  // adapter with one path runs 1 and says so in the log. From the next watch on; the scan listens on A.
-  void set_antennas(int n);
+  // What a watch does with the adapter's two antennas, from the next watch on (the scan listens on A).
+  // One (the default): antenna A. Combine: both combined (analog: added in phase, dsp/combine.h; HDZero: carrier
+  // by carrier), through fades one antenna does not ride out, for more CPU. Best: one at a time, the better one
+  // (analog: the cleaner, dsp/combine.h; HDZero: the stronger while the one in use is weak, dsp/hdz/select.h),
+  // for about what one antenna costs; the status then says which is receiving ("ant_active": 0 = A, 1 = B).
+  // An adapter with one path runs One and says so in the log.
+  void set_diversity(Diversity d);
   // Debug: save the next `seconds` of watched IQ as PREFIX.cs16 + PREFIX.json (kp_replay / hdz_replay read
   // them). With two antennas B goes beside it as PREFIX-b.cs16 (the replay tools' --b).
   void record(double seconds, const std::string &prefix);
@@ -183,8 +189,10 @@ private:
   Kind _resume_kind = Kind::Analog;
   double _gain_db = kGainAuto;
   double _gain_now = -1, _gain_max = 0;  // status: the gain in use (-1: the chip's AGC); the receiver's range
-  int _ants_req = 1, _paths = 1;  // set_antennas; what the adapter has
-  std::atomic<int> _ants{1};      // what the watch runs (DSP thread writes)
+  Diversity _div_req = Diversity::One;  // set_diversity
+  int _paths = 1;                       // what the adapter has
+  std::atomic<int> _ants{1};            // antennas the watch listens to (DSP thread writes)
+  std::atomic<int> _ant_active{-1};     // Best: the antenna receiving now (DSP thread writes); -1: not a Best watch
   FaultWindow _faults;            // stream restarts in this watch
   uint64_t _dropped_at_watch = 0; // every queue's drops when this watch began
   // recording (DSP thread writes; the request is under _m)
@@ -303,8 +311,8 @@ private:
 
 #if KP_HDZ
   // ---- HDZero (watch_hdz.cpp) ----
-  // A watch decodes on five threads (six with two antennas: the second antenna's resampler is a stage of its own
-  // after the DSP thread): the DSP thread resamples (40 -> 27 MS/s), the front-end thread (pinned to the fastest
+  // A watch decodes on five threads (six with two antennas combined: the second antenna's resampler is a stage
+  // of its own after the DSP thread; with Diversity::Best that thread idles): the DSP thread resamples (40 -> 27 MS/s), the front-end thread (pinned to the fastest
   // core where one is) finds and corrects each symbol, the equalizer thread turns the symbols into each frame's
   // picture stream, the decode thread and its helper share the rows of the block decoder (picture stream -> RGBX
   // frame, to the FrameSink). No single core keeps up with the whole decoder, and a Quest 3S core held at
@@ -389,7 +397,11 @@ private:
 
   // DSP-thread state
   std::unique_ptr<hdz::Resampler> _rs;
-  bool _two = false;  // this watch runs both antennas
+  bool _two = false;   // this watch runs both antennas through the decoder (Combine)
+  bool _best = false;  // this watch runs one at a time (Best): _sel picks, from what the front end reads
+  hdz::AntennaSelect _sel;
+  std::atomic<bool> _fe_locked{false};  // front-end thread writes after every block: its lock, and the antenna
+  std::atomic<float> _fe_reading{0};    // in use's signal over noise, dB
   hdz::FrontEnd::FrameFn _on_cells;  // used by the equalizer thread
   uint64_t _watch_id = 0;
   double _rs_shift = 0;

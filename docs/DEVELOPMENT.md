@@ -221,10 +221,22 @@ status's `watch.latency_ms` is the total for whichever system is watched.
 
 ## Two antennas
 
-The RTL8812BU sends both of its antennas in every sample. Settings → "Two antennas" (on by default in the app, one antenna in `kp_live` and the web version;
-`kp_live --antennas 2`) adds them in phase before the FM demodulator, each weighted by how clean it is
-(`native/dsp/combine.h`): the picture holds through fades that take out one antenna. The scan still listens
-on antenna A.
+The RTL8812BU sends both of its antennas in every sample. Settings → Video → Diversity, **Combine** (the default
+in the app; one antenna in `kp_live` and the web version; `kp_live --antennas 2`) adds them in phase before the
+FM demodulator, each weighted by how clean it is (`native/dsp/combine.h`): the picture holds through fades that
+take out one antenna. The scan still listens on antenna A.
+
+Diversity **Best** (`kp_live --antennas best`, `kp_replay --select`; debug: `--es diversity best|combine`, and
+`--ei antennas 1` for antenna A alone, which the settings no longer offer) receives on one antenna at a time,
+for about one antenna's CPU: analog the cleaner one (the combiner's select mode: its sums over an eighth of the
+samples, a change of antenna carries the carrier's phase through, so it is free), HDZero the stronger one while
+the one in use is weak (`native/dsp/hdz/select.h`; there a change damages its frame, see
+`native/dsp/hdz/README.md` "Best antenna"). The status then has `ant_active` (0 = A, 1 = B) and the readout
+marks that antenna; HDZero's figure for the idle antenna is an estimate from the two levels (`~17 dB`).
+Measured on this PC (2026-12-01): analog, combine 58 ms per second of signal, best 16 ms; `ab-move` frames of
+600: A 489, B 558, best 584, combined 585, and with noise added best gets about a third of what combining adds
+over the better antenna (348 against 315 and 413); picture noise on the still take with noise added: combined
+2.0 to 2.3 dB cleaner than the better antenna, best 0.1 to 0.5 dB. Not measured on a phone or a Quest.
 
 While watching with both, the app's label ends with `A x B y dB` (status `ant_snr_db`): each antenna's carrier
 over its noise as the combiner measures it, mean power over mean power for the last second. It is for telling

@@ -4,6 +4,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PanelTest {
+    // Diversity's first read: v0.0.1 stored a switch ("antennas2"), on = combine, off = antenna A alone (now Best)
+    @Test fun diversity_first_read() {
+        assertEquals("combine", diversityFrom(null, null))
+        assertEquals("combine", diversityFrom(null, true))
+        assertEquals("best", diversityFrom(null, false))
+        assertEquals("best", diversityFrom("best", true))
+        assertEquals("combine", diversityFrom("combine", false))
+        assertEquals("combine", diversityFrom("sideways", false))  // unknown: the default
+    }
+
     @Test fun scan_systems_map() {
         assertEquals(Native.SCAN_BOTH, scanSystems(0))
         assertEquals(Native.SCAN_ANALOG, scanSystems(1))

@@ -15,6 +15,9 @@ object Native {
     @JvmStatic external fun superspeed(): Boolean
     const val ANALOG = 0   // kind
     const val HDZERO = 1
+    const val DIV_ONE = 0      // setDiversity (kp::Diversity's order)
+    const val DIV_COMBINE = 1
+    const val DIV_BEST = 2
     const val SCAN_ANALOG = 1  // systems, a bit each
     const val SCAN_HDZERO = 2
     const val SCAN_BOTH = 3
@@ -37,8 +40,10 @@ object Native {
     @JvmStatic external fun setGain(db: Double)
     /** Analog: NTSC chroma comb (fewer rainbows on OSD text, ~60 % more decode CPU), from the next watch on. */
     @JvmStatic external fun setComb(on: Boolean)
-    /** 2: both of the adapter's antennas, combined (through fades, more CPU); 1: antenna A. From the next watch on. */
-    @JvmStatic external fun setAntennas(n: Int)
+    /** The adapter's two antennas, from the next watch on. DIV_COMBINE: both combined (through fades, more CPU).
+     *  DIV_BEST: the better one at a time (about one antenna's CPU; the status says which: "ant_active").
+     *  DIV_ONE: antenna A (debug). */
+    @JvmStatic external fun setDiversity(mode: Int)
     /** Debug, HDZero: the front-end thread kept on the fastest core: 1 always, 0 never, -1 when one core is the fastest (the default). */
     @JvmStatic external fun setPin(mode: Int)
     /** Debug: save the next [seconds] of watched IQ as [prefix].cs16 + .json (two antennas: + [prefix]-b.cs16). */

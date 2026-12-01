@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Diversity: Combine or Best.** Settings → Video → Diversity is now a choice. Combine adds both antennas
+  together, as before. Best receives on the better antenna alone, for about the CPU of one antenna; the link
+  status marks the antenna that is receiving. "Off" (antenna A only) is gone: if you had Diversity off you now
+  get Best.
+
 ## v0.0.1 — 2026-11-30
 
 First release. Two APKs:
