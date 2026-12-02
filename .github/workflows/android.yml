@@ -1,5 +1,5 @@
-# Build the debug APK on every push to main and publish it as the rolling "main" pre-release
-# (tag main-latest, replaced each time). No versioned releases yet.
+# Build the phone and Quest debug APKs on every push to main and publish them as the rolling "main" pre-release
+# (tag main-latest, replaced each time). Versioned releases: release.yml.
 name: android
 
 on:
@@ -42,21 +42,22 @@ jobs:
 
       # the toolchain (Android SDK/NDK, JDK, Gradle, CMake, mipsel binutils) comes from shell.nix
       - name: Build
-        run: nix-shell --run "scripts/build-android.sh phone"
+        run: nix-shell --run "cd android && gradle --no-daemon -q assemblePhoneDebug assembleQuestDebug"
 
       - name: Publish the main release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           cp android/app/build/outputs/apk/phone/debug/app-phone-debug.apk kepyur-main.apk
+          cp android/app/build/outputs/apk/quest/debug/app-quest-debug.apk kepyur-main-quest.apk
           short=$(git rev-parse --short HEAD)
           {
-            echo "Debug APK built from \`main\` at ${short}:"
+            echo "Debug APKs built from \`main\` at ${short}:"
             echo
             git log -1 --format='%s'
             echo
-            echo "Rolling build, replaced on every push to main. Install: \`adb install -r kepyur-main.apk\`."
+            echo "Rolling build, replaced on every push to main. Install: \`adb install -r kepyur-main.apk\` (phone) or \`kepyur-main-quest.apk\` (Quest)."
           } > notes.md
           gh release delete main-latest --yes --cleanup-tag || true
-          gh release create main-latest kepyur-main.apk --prerelease --target "$GITHUB_SHA" \
+          gh release create main-latest kepyur-main.apk kepyur-main-quest.apk --prerelease --target "$GITHUB_SHA" \
             --title "main (${short})" --notes-file notes.md

@@ -11,8 +11,8 @@ Releases: CI (`.github/workflows/release.yml`) builds and signs both APKs when a
 equal `v` + `versionName` (`android/app/build.gradle.kts`) and `CHANGELOG.md` must have a `## vX.Y.Z` section.
 Bump `versionCode` with every release.
 
-The latest APK from `main` is the rolling **main** pre-release (tag `main-latest`), rebuilt by CI
-(`.github/workflows/android.yml`) on every push to `main`. It is a debug build signed with CI's key: when
+The latest phone and Quest APKs from `main` are the rolling **main** pre-release (tag `main-latest`), rebuilt by CI
+(`.github/workflows/android.yml`) on every push to `main`. They are debug builds signed with CI's key: when
 switching between it, a release, or a locally built kepyur, uninstall first (`adb uninstall com.kepyur.app`).
 
 The web version is the app's own decoder compiled to WebAssembly, talking to the adapter over WebUSB, at 20 MS/s
