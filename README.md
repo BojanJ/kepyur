@@ -2,6 +2,10 @@
 
 **Watch FPV video on your phone or Meta Quest, analog and HDZero, with a USB Wi-Fi adapter.**
 
+![Scanning: live HDZero video on the left, the channels found so far on the right](docs/scanning.jpg)
+
+<img src="docs/manual-tune.jpg" width="49%" alt="Tune manually: the channel grid, with recent channels on the left"> <img src="docs/settings.jpg" width="49%" alt="Settings: video options, each marked if it costs more CPU">
+
 Plug a TP-Link Archer T4U v3 into your phone or headset, hit Scan, and Kepyur finds every analog and HDZero
 video signal in the air and shows you the one you pick. Spectate a race, follow a friend's flight, or keep an
 eye on your own quad, with no goggles and no receiver module.
