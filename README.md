@@ -25,7 +25,8 @@ eye on your own quad, with no goggles and no receiver module.
   signal loss, so you can see where the drone went down.
 - **Low latency.** Measured and shown on screen: about 13 ms on a Quest 3S with HDZero.
 - **In the browser too.** The [web version](https://gilankpam.github.io/kepyur/) runs the same receiver in
-  Chrome or Edge on a computer (analog only).
+  Chrome or Edge on a computer, analog and HDZero, with the phone app's screens: a laptop ground station
+  with nothing to install. It also works offline and can be installed as an app.
 
 ## What you need
 
@@ -59,7 +60,17 @@ pressing the left controller's ≡ button.
 ## Web version
 
 **https://gilankpam.github.io/kepyur/**: plug the adapter into your computer, click Connect, and use your
-monitor as the video receiver. Works in Chrome and Edge (Firefox and Safari have no WebUSB).
+monitor as the video receiver. Works in Chrome and Edge (Firefox and Safari have no WebUSB). It is the phone
+app in a browser window: analog and HDZero (with its OSD), both antennas, the channel panel, manual tune,
+Settings and the readout.
+
+- **At the field without internet:** open the page once at home. After that it loads offline, and Chrome or
+  Edge can install it as an app (the install icon in the address bar).
+- **Keys:** `C` the channel list, `S` stats, `F` full screen, `Esc` closes. Move the mouse over the picture for
+  Tune, Stats and Settings.
+- **HDZero needs a fast enough computer** and a steady USB 3 link at 40 MS/s. If yours can't keep up, the
+  picture stutters and the readout and edges say so (dropped frames, "USB link unstable"). Analog drops to
+  20 MS/s by itself on a host whose USB faults at 40.
 
 - **Windows:** swap the adapter's driver for WinUSB once with [Zadig](https://zadig.akeo.ie/) (Options → List All
   Devices → the adapter, e.g. "802.11ac NIC" with USB ID 2357 0115 → WinUSB → Replace Driver). The page walks

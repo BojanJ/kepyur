@@ -1,5 +1,5 @@
 // Static server for the built site (default: build/web/site) on http://localhost:8080 with the cross-origin
-// isolation headers the WebAssembly threads need (on GitHub Pages coi-serviceworker.js adds them instead).
+// isolation headers the WebAssembly threads need (on GitHub Pages the site's service worker, sw.js, adds them instead).
 // localhost counts as a secure context, which WebUSB requires.
 //   node web/serve.mjs [port] [directory]
 import { createServer } from 'node:http';
@@ -9,7 +9,8 @@ import { fileURLToPath } from 'node:url';
 
 const port = Number(process.argv[2] ?? 8080);
 const root = process.argv[3] ? resolve(process.argv[3]) : join(fileURLToPath(new URL('..', import.meta.url)), 'build', 'web', 'site');
-const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.wasm': 'application/wasm', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png' };
+const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.wasm': 'application/wasm', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png',
+  '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.ttf': 'font/ttf', '.bmp': 'image/bmp' };
 
 createServer(async (req, res) => {
   const path = normalize(decodeURIComponent(new URL(req.url, 'http://x').pathname)).replace(/^(\.\.[/\\])+/, '');

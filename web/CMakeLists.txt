@@ -22,19 +22,27 @@ add_library(kepyur_dsp STATIC ${ROOT}/native/dsp/video.cpp ${ROOT}/native/dsp/sp
   ${ROOT}/native/dsp/log.cpp)
 target_include_directories(kepyur_dsp PUBLIC ${ROOT}/native/dsp)
 target_compile_options(kepyur_dsp PRIVATE -O3 -ffast-math)
+# HDZero (native/dsp/hdz/README.md): plain C++ with compiler vector types, so -msimd128 vectorises it here too
+add_library(kepyur_hdz STATIC ${ROOT}/native/dsp/hdz/tables.cpp ${ROOT}/native/dsp/hdz/blocks.cpp
+  ${ROOT}/native/dsp/hdz/resample.cpp ${ROOT}/native/dsp/hdz/fft.cpp ${ROOT}/native/dsp/hdz/frontend.cpp
+  ${ROOT}/native/dsp/hdz/datalink.cpp ${ROOT}/native/dsp/hdz/hdz.cpp ${ROOT}/native/dsp/hdz/select.cpp)
+target_include_directories(kepyur_hdz PUBLIC ${ROOT}/native/dsp/hdz)
+target_link_libraries(kepyur_hdz PUBLIC kepyur_dsp)
+target_compile_options(kepyur_hdz PRIVATE -O3 -ffast-math)
 
 set(LIBUSB_PREFIX "" CACHE PATH "where web/libusb installed libusb-1.0.a")
 # usb_abort.cpp: WebUSB cannot cancel a transfer; a stopped stream's reads are aborted instead (--wrap)
-# analog only: HDZero needs 40 MS/s, WebUSB carries 20 (radio.h builds without it under Emscripten)
+# both systems; WebUSB carries 40 MS/s (steady on macOS, not on every host: analog falls back to 20 by itself)
 add_executable(kepyur kepyur_web.cpp usb_abort.cpp ${ROOT}/native/radio/radio.cpp ${ROOT}/native/radio/watch_analog.cpp
-  ${ROOT}/native/radio/rules.cpp)
+  ${ROOT}/native/radio/watch_hdz.cpp ${ROOT}/native/radio/rules.cpp ${ROOT}/native/radio/cores.cpp)
 target_include_directories(kepyur PRIVATE ${ROOT}/native/radio)
 target_compile_options(kepyur PRIVATE -O2 -Wall)
-target_link_libraries(kepyur kepyur_dsp wsdrcore)
+target_link_libraries(kepyur kepyur_hdz kepyur_dsp wsdrcore)
 target_link_directories(kepyur PRIVATE ${LIBUSB_PREFIX}/lib)
-# A fixed heap (growth + pthreads slows every heap access), a thread pool (the radio starts ~6), 1 MB stacks.
+# A fixed heap (growth + pthreads slows every heap access), a thread pool (the radio up to 7 with HDZero, the
+# receiver and libusb a few, the bridge 3: 20 leaves room), 1 MB stacks.
 target_link_options(kepyur PRIVATE ${KP_EXC} -sJSPI -lembind -sENVIRONMENT=web,worker -sMODULARIZE -sEXPORT_ES6
-  -sINITIAL_MEMORY=512MB -sSTACK_SIZE=1MB -sDEFAULT_PTHREAD_STACK_SIZE=1MB -sPTHREAD_POOL_SIZE=12
+  -sINITIAL_MEMORY=512MB -sSTACK_SIZE=1MB -sDEFAULT_PTHREAD_STACK_SIZE=1MB -sPTHREAD_POOL_SIZE=20
   -sEXPORT_NAME=createKepyur
   -Wl,--wrap=libusb_cancel_transfer -Wl,--wrap=libusb_submit_transfer
   -sEXPORTED_FUNCTIONS=_kp_init,_kp_cmd,_kp_frame_ack,_malloc,_free

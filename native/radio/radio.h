@@ -6,7 +6,7 @@
 //   test   - stream at a given rate and only count banks (USB/controller soak, no DSP)
 // The Receiver's sink only copies banks into a queue (wifi-sdr rule); everything else runs on the DSP thread and
 // the threads after it. radio.cpp: what both systems share. watch_analog.cpp, watch_hdz.cpp: each system's watch
-// pipeline and scan step. The web version is built without HDZero (WebUSB carries 20 MS/s, HDZero needs 40).
+// pipeline and scan step. KP_HDZ 0 builds analog only (both systems are on by default, the web build too).
 #pragma once
 #include <array>
 #include <atomic>
@@ -27,11 +27,7 @@
 #include "video.h"
 
 #ifndef KP_HDZ
-#ifdef __EMSCRIPTEN__
-#define KP_HDZ 0
-#else
 #define KP_HDZ 1
-#endif
 #endif
 #if KP_HDZ
 #include "hdz.h"

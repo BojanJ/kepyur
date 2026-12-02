@@ -1,11 +1,22 @@
 #include "cores.h"
 
+#ifndef __EMSCRIPTEN__
 #include <sched.h>
+#endif
 
 #include <cstdio>
 
 namespace kp {
 
+#ifdef __EMSCRIPTEN__
+// a browser has no affinity calls and no cpufreq: every core alike, nothing pinned
+int fastest_core(bool *alone) {
+  if (alone) *alone = false;
+  return -1;
+}
+bool keep_on_core(int) { return false; }
+void any_core() {}
+#else
 int fastest_core(bool *alone) {
   int best = -1, as_fast = 0;
   long best_khz = -1;
@@ -41,5 +52,6 @@ void any_core() {
   for (int c = 0; c < CPU_SETSIZE; c++) CPU_SET(c, &all);
   sched_setaffinity(0, sizeof all, &all);
 }
+#endif
 
 }  // namespace kp

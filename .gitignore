@@ -7,3 +7,4 @@ local.properties
 logs/
 rec/
 docs/superpowers/
+node_modules/

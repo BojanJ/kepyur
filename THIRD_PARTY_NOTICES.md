@@ -5,7 +5,7 @@ their own licenses.
 
 ## HDZero OSD font
 
-`android/app/src/main/assets/osd/BTFL_000.bmp`, the Betaflight OSD font from
+`android/app/src/main/assets/osd/BTFL_000.bmp` (and its copy `web/app/src/osd/BTFL_000.bmp`), the Betaflight OSD font from
 [hdzero-goggle](https://github.com/hd-zero/hdzero-goggle) (`mkapp/app/resource/OSD/FC/BTFL_000.bmp`).
 
 ```
@@ -34,7 +34,7 @@ SOFTWARE.
 
 ## IBM Plex
 
-`android/app/src/main/res/font/ibm_plex_*.ttf`, from [IBM Plex](https://github.com/IBM/plex), unmodified.
+`android/app/src/main/res/font/ibm_plex_*.ttf` (and the web copies in `web/app/src/fonts/`), from [IBM Plex](https://github.com/IBM/plex), unmodified.
 
 ```
 Copyright © 2017 IBM Corp. with Reserved Font Name "Plex"
@@ -130,4 +130,34 @@ INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
 DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
+```
+
+## coi-serviceworker
+
+`web/app/public/sw.js` adds the cross-origin isolation headers the way
+[coi-serviceworker](https://github.com/gzuidhof/coi-serviceworker) does (its licence also ships beside it as
+`coi-serviceworker.LICENSE`).
+
+```
+MIT License
+
+Copyright (c) 2021 Guido Zuidhof
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 ```

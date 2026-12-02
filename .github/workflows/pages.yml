@@ -1,5 +1,5 @@
 # The web version (web/, scripts/build-web.sh) on GitHub Pages, rebuilt on every push to main that touches it.
-# Pages cannot send the COOP/COEP headers the WebAssembly threads need: web/site/coi-serviceworker.js adds them
+# Pages cannot send the COOP/COEP headers the WebAssembly threads need: web/app/public/sw.js adds them
 # (the first visit reloads once).
 name: pages
 
@@ -46,6 +46,11 @@ jobs:
         with:
           path: build/web/emcache
           key: emcache-${{ hashFiles('shell.nix', 'web/CMakeLists.txt') }}
+      # the page's npm packages (web/app: Svelte, Vite)
+      - uses: actions/cache@v6
+        with:
+          path: ~/.npm
+          key: npm-${{ hashFiles('web/app/package-lock.json') }}
 
       # the web shell: emscripten, Node, cmake, mipsel binutils (no Android SDK/NDK)
       - name: Build

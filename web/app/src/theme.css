@@ -1,0 +1,41 @@
+/* The Android app's design tokens (android/app/src/main/java/com/kepyur/app/Theme.kt, object K): same names,
+   dp as px. IBM Plex (OFL) bundled, so the page works offline. */
+@font-face { font-family: 'Plex Sans'; font-weight: 400; font-display: block; src: url('./fonts/ibm_plex_sans_regular.ttf') format('truetype'); }
+@font-face { font-family: 'Plex Sans'; font-weight: 500; font-display: block; src: url('./fonts/ibm_plex_sans_medium.ttf') format('truetype'); }
+@font-face { font-family: 'Plex Sans'; font-weight: 600; font-display: block; src: url('./fonts/ibm_plex_sans_semibold.ttf') format('truetype'); }
+@font-face { font-family: 'Plex Mono'; font-weight: 400; font-display: block; src: url('./fonts/ibm_plex_mono_regular.ttf') format('truetype'); }
+@font-face { font-family: 'Plex Mono'; font-weight: 500; font-display: block; src: url('./fonts/ibm_plex_mono_medium.ttf') format('truetype'); }
+@font-face { font-family: 'Plex Mono'; font-weight: 600; font-display: block; src: url('./fonts/ibm_plex_mono_semibold.ttf') format('truetype'); }
+
+:root {
+  --void: #000000;
+  --surface: #0f1316;
+  --raised: #171d22;
+  --line: #2c3742;
+  --button-line: #3a4652;
+  --row-line: #1e262d;
+  --text: #eef3f6;
+  --text2: #b3bec8;
+  --text3: #8794a0;
+  --accent: #5cc8ff;
+  --caution: #ffb547;
+  --critical: #ff6b57;
+  --hdzero: #b9a6ff;
+  --selected: #132430;
+  --on-light: #0b0f12;
+  --card-ground: #0b0e10;
+  --bar-off: #33404b;
+  --badge-line: #8c9aa6;
+  --on-hdzero: #140f24;
+  --on-accent: #04131c;
+  --sans: 'Plex Sans', system-ui, sans-serif;
+  --mono: 'Plex Mono', ui-monospace, monospace;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--void); color: var(--text); font-family: var(--sans); overflow: hidden; }
+button { font: inherit; color: inherit; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0s !important; transition-duration: 0s !important; }
+}

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Web version: the phone app in the browser.** HDZero (with its OSD) as well as analog, watched at
+  40 MS/s, both antennas (Combine or Best), the NTSC colour filter, the channel panel and manual tune with
+  recent channels, Settings, the readout, warning stripes, stats, and the video view kept on an unplug (a
+  replug returns to the channel). It works offline once opened and can be installed as an app. Keys: `C`
+  channels, `S` stats, `F` full screen, `Esc` closes. Not yet tried on hardware: HDZero in the browser, and
+  how much CPU drawing 60 fps HDZero costs there.
+
 - **Diversity: Combine or Best.** Settings → Video → Diversity is now a choice. Combine adds both antennas
   together, as before. Best receives on the better antenna alone, for about the CPU of one antenna; the link
   status marks the antenna that is receiving. "Off" (antenna A only) is gone: if you had Diversity off you now
